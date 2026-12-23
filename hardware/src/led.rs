@@ -5,13 +5,32 @@ use embedded_graphics::{pixelcolor::Rgb565, prelude::IntoStorage};
 use crate::mcu::{GPIOB, GPIOC, ahb_frequency, set_alternate_function, set_field};
 
 const PERIOD: u16 = 58;
+/// Slow blink: 0.5 s on, then 1 s off.
+const SLOW_PERIOD: u16 = 15_000;
+const SLOW_ON: u16 = 5_000;
 const PINS: [(usize, u32); 3] = [(GPIOB, 4), (GPIOB, 5), (GPIOC, 8)];
 
 pub struct Led {
     enabled: bool,
+    slow: bool,
 }
 
 impl Led {
+    fn configure_timer(slow: bool) {
+        let timer = unsafe { &*stm32h7::stm32h725::TIM3::ptr() };
+        let frequency = ahb_frequency();
+        let psc = if slow {
+            frequency / 10_000 - 1
+        } else {
+            2048 * (frequency / 1_000_000) / 135 - 1
+        };
+        timer.psc().write(|w| unsafe { w.bits(psc) });
+        timer
+            .arr()
+            .write(|w| unsafe { w.bits(u32::from(if slow { SLOW_PERIOD } else { PERIOD }) - 1) });
+        timer.egr().write(|w| w.ug().update());
+    }
+
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         let rcc = unsafe { &*stm32h7::stm32h725::RCC::ptr() };
@@ -24,12 +43,7 @@ impl Led {
         rcc.apb1lrstr().modify(|_, w| w.tim3rst().set_bit());
         rcc.apb1lrstr().modify(|_, w| w.tim3rst().clear_bit());
 
-        timer
-            .psc()
-            .write(|w| unsafe { w.bits(2048 * (ahb_frequency() / 1_000_000) / 135 - 1) });
-        timer
-            .arr()
-            .write(|w| unsafe { w.bits(u32::from(PERIOD - 1)) });
+        Self::configure_timer(false);
         timer
             .ccmr1_output()
             .write(|w| w.oc1m().pwm_mode2().oc2m().pwm_mode2());
@@ -39,7 +53,6 @@ impl Led {
                 .ccr(channel)
                 .write(|w| unsafe { w.bits(u32::from(PERIOD)) });
         }
-        timer.egr().write(|w| w.ug().update());
         timer.sr().write(|w| unsafe { w.bits(0) });
 
         for (port, pin) in PINS {
@@ -50,21 +63,26 @@ impl Led {
             set_field(port, 0x00, pin * 2, 2, 3);
         }
 
-        Self { enabled: false }
+        Self {
+            enabled: false,
+            slow: false,
+        }
     }
 
     pub fn set_color(&mut self, color: Rgb565) {
+        if self.slow {
+            Self::configure_timer(false);
+            self.slow = false;
+        }
         self.show(color, u32::from(PERIOD), u32::from(PERIOD));
     }
 
     pub fn blink(&mut self, color: Rgb565) {
-        let timer = unsafe { &*stm32h7::stm32h725::TIM3::ptr() };
-        timer
-            .psc()
-            .write(|w| unsafe { w.bits(ahb_frequency() / 10_000 - 1) });
-        timer.arr().write(|w| unsafe { w.bits(10_000 - 1) });
-        timer.egr().write(|w| w.ug().update());
-        self.show(color, 10_000, 5_000);
+        if !self.slow {
+            Self::configure_timer(true);
+            self.slow = true;
+        }
+        self.show(color, u32::from(SLOW_PERIOD), u32::from(SLOW_ON));
     }
 
     /// Lights each channel for `on` of every `period` ticks at full component.

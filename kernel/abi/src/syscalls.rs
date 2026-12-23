@@ -145,7 +145,9 @@ macro_rules! syscall_definitions {
             }
             0x60 => fn battery() -> u32 {
                 let percent = n0120_hardware::battery_percentage().map_err(|_| Error::EIO)?;
-                Ok(u32::from(percent) | u32::from(n0120_hardware::battery_is_charging()) << 8)
+                let full = n0120_hardware::battery_is_full();
+                let charging = n0120_hardware::battery_is_charging() && !full;
+                Ok(u32::from(percent) | u32::from(charging) << 8)
             }
             0x61 => fn battery_millivolts() -> u32 {
                 let volts = n0120_hardware::battery_voltage().map_err(|_| Error::EIO)?;

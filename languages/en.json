@@ -378,6 +378,7 @@
     "python_font": "Python font",
     "language": "Language",
     "time": "Time",
+    "charging_led": "Charging LED",
     "power_off": "Shut down",
     "precision_prompt": "Enter a value between 1 and 14:",
     "precision_invalid": "Invalid value: enter an integer from 1 to 14.",

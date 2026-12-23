@@ -378,6 +378,7 @@
     "python_font": "Police Python",
     "language": "Langue",
     "time": "Heure",
+    "charging_led": "LED de charge",
     "power_off": "Éteindre",
     "precision_prompt": "Entrez une valeur entre 1 et 14 :",
     "precision_invalid": "Valeur invalide : choisissez un entier de 1 à 14.",

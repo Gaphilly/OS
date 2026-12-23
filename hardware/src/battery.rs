@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use stm32h7::stm32h725;
 
 use crate::mcu::{GPIOB, GPIOC, delay_us, set_field};
 
 const TIMEOUT: usize = 1_000_000;
+/// 96 % on the voltage curve: the top few percent are unreliable.
+const FULL_MILLIVOLTS: u32 = 4_178;
+// Faster than the battery charges or drains, slower than the voltage shifts by when a charger
+// is plugged in or out.
+const STEP_MS: u32 = 60_000;
 
 pub fn initialize_battery() -> Result<(), &'static str> {
     let rcc = unsafe { &*stm32h725::RCC::ptr() };
@@ -100,16 +105,67 @@ pub fn battery_is_charging() -> bool {
 
 /// Voltage-based estimate using Omicron's battery percentage calculation.
 pub fn battery_percentage() -> Result<u8, &'static str> {
-    // 1% is 6 mV, less than the ADC noise and the dips under load: average a reading a second.
-    static MILLIVOLTS: AtomicU32 = AtomicU32::new(0);
-    static SAMPLED_MS: AtomicU32 = AtomicU32::new(0);
-    // Last shown percentage + 1 (0: none yet), and when it last changed.
     static SHOWN: AtomicU32 = AtomicU32::new(0);
     static CHANGED_MS: AtomicU32 = AtomicU32::new(0);
-    // Faster than the battery charges or drains, slower than the voltage shifts by when a charger
-    // is plugged in or out.
-    const STEP_MS: u32 = 60_000;
-    let powered = battery_is_charging() || crate::usb::usb_powered();
+    let charging = battery_is_charging();
+    let plugged = crate::usb::usb_powered();
+    let powered = charging || plugged;
+    let average = average_millivolts()?;
+    let now = (crate::micros() / 1000) as u32;
+    // Above 96 % while plugged, the cell is close enough to full: the last few percent are
+    // unreliable and may never be reached.
+    let full = battery_is_full();
+    let measured = ((average as f32 / 1000.0 - 3.6) * 166.0).clamp(0.0, 100.0) as u32;
+    // Rises only while powered and falls only on battery, a step at most each STEP_MS: the shift
+    // of plugging a charger in or out spreads over minutes instead of jumping.
+    let percent = if full {
+        100
+    } else {
+        let smoothed = match SHOWN.load(Ordering::Relaxed) {
+            0 => measured,
+            shown => {
+                let shown = shown - 1;
+                let toward = if powered {
+                    measured > shown
+                } else {
+                    measured < shown
+                };
+                if toward && now.wrapping_sub(CHANGED_MS.load(Ordering::Relaxed)) >= STEP_MS {
+                    CHANGED_MS.store(now, Ordering::Relaxed);
+                    if powered { shown + 1 } else { shown - 1 }
+                } else {
+                    shown
+                }
+            }
+        };
+        // 100 % is reserved for the full state, so a stale 100 % can never disagree with the LED.
+        smoothed.min(99)
+    };
+    SHOWN.store(percent + 1, Ordering::Relaxed);
+    Ok(percent as u8)
+}
+
+/// Whether the cell is full (at least 96 %) while the charger is plugged in.
+pub fn battery_is_full() -> bool {
+    static FULL: AtomicBool = AtomicBool::new(false);
+    if !crate::usb::usb_powered() {
+        FULL.store(false, Ordering::Relaxed);
+        return false;
+    }
+    if FULL.load(Ordering::Relaxed) {
+        return true;
+    }
+    let full = average_millivolts().is_ok_and(|average| average >= FULL_MILLIVOLTS);
+    if full {
+        FULL.store(true, Ordering::Relaxed);
+    }
+    full
+}
+
+fn average_millivolts() -> Result<u32, &'static str> {
+    static MILLIVOLTS: AtomicU32 = AtomicU32::new(0);
+    static SAMPLED_MS: AtomicU32 = AtomicU32::new(0);
+    // 1% is 6 mV, less than the ADC noise and the dips under load: average a reading a second.
     let now = (crate::micros() / 1000) as u32;
     let mut average = MILLIVOLTS.load(Ordering::Relaxed);
     if average == 0 {
@@ -126,26 +182,5 @@ pub fn battery_percentage() -> Result<u8, &'static str> {
         MILLIVOLTS.store(average, Ordering::Relaxed);
         SAMPLED_MS.store(now, Ordering::Relaxed);
     }
-    let measured = ((average as f32 / 1000.0 - 3.6) * 166.0).clamp(0.0, 100.0) as u32;
-    // Rises only while powered and falls only on battery, a step at most each STEP_MS: the shift
-    // of plugging a charger in or out spreads over minutes instead of jumping.
-    let percent = match SHOWN.load(Ordering::Relaxed) {
-        0 => measured,
-        shown => {
-            let shown = shown - 1;
-            let toward = if powered {
-                measured > shown
-            } else {
-                measured < shown
-            };
-            if toward && now.wrapping_sub(CHANGED_MS.load(Ordering::Relaxed)) >= STEP_MS {
-                CHANGED_MS.store(now, Ordering::Relaxed);
-                if powered { shown + 1 } else { shown - 1 }
-            } else {
-                shown
-            }
-        }
-    };
-    SHOWN.store(percent + 1, Ordering::Relaxed);
-    Ok(percent as u8)
+    Ok(average)
 }

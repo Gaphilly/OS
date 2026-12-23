@@ -116,7 +116,7 @@ fn transfer(
     if owner == 0 {
         return Err(Error::EACCES);
     }
-    cortex_m::interrupt::free(|cs| {
+    let result = cortex_m::interrupt::free(|cs| {
         let mut device = DEVICE.borrow(cs).borrow_mut();
         let device = device.as_mut().ok_or(Error::EIO)?;
         if device.interface.owner.is_some_and(|id| id != owner) {
@@ -138,7 +138,11 @@ fn transfer(
             });
         device.update_receiver();
         result
-    })
+    });
+    if matches!(result, Ok(length) if length > 0) {
+        crate::power::usb_activity();
+    }
+    result
 }
 
 pub fn release(owner: u32) {

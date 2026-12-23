@@ -378,6 +378,7 @@
     "python_font": "Python-lettertype",
     "language": "Taal",
     "time": "Tijd",
+    "charging_led": "Oplaadled",
     "power_off": "Uitschakelen",
     "precision_prompt": "Voer een waarde tussen 1 en 14 in:",
     "precision_invalid": "Ongeldige waarde: voer een geheel getal van 1 tot 14 in.",

@@ -204,7 +204,7 @@ fn main() -> u32 {
                     }
 
                     if ui
-                        .list_row(Icon::CircleDashed, s.t("settings.system"), "3")
+                        .list_row(Icon::CircleDashed, s.t("settings.system"), "4")
                         .clicked
                     {
                         page = Page::System;
@@ -356,6 +356,16 @@ fn main() -> u32 {
                     }
 
                     auto_off(ui, s.t("settings.auto_off"), s.t("settings.never"));
+
+                    let charging_led =
+                        librecalc_abi::setting(setting::CHARGING_LED) != Ok(0);
+                    ui.toggle(s.t("settings.charging_led"), charging_led)
+                        .on_change(|on| {
+                            let _ = librecalc_abi::set_setting(
+                                setting::CHARGING_LED,
+                                u32::from(on),
+                            );
+                        });
 
                     if ui.button(s.t("settings.back")).clicked {
                         page = Page::Main;
