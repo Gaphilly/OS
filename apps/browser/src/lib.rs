@@ -9,6 +9,8 @@ mod jpeg;
 mod net;
 mod png;
 mod pointer;
+mod records;
+mod stream;
 
 use alloc::{format, string::String, vec::Vec};
 use graphite_ui::{Align, Font, Icon};
@@ -24,6 +26,23 @@ const HOST: &[u8] = b"browser/host";
 const USER: &[u8] = b"browser/user";
 const PASSWORD: &[u8] = b"browser/password";
 const QUALITY: &[u8] = b"browser/quality";
+const MOBILE: &[u8] = b"browser/mobile";
+const SUPERSAMPLE: &[u8] = b"browser/supersample";
+const PRIVATE: &[u8] = b"browser/private";
+const STATS: &[u8] = b"browser/stats";
+const MAX_TABS: usize = 4;
+fn enabled(key: &[u8], default: bool) -> bool {
+    librecalc_abi::store_get(key)
+        .ok()
+        .and_then(|value| value.first())
+        .map_or(default, |value| *value != 0)
+}
+fn save_flag(key: &[u8], value: bool) {
+    let _ = librecalc_abi::store_set(key, &[u8::from(value)]);
+}
+fn now() -> u64 {
+    librecalc_abi::uptime().unwrap_or(0)
+}
 const START: &str = "https://www.google.com/";
 /// Below the status bar, from the first row of the kit's 6-row strips that the bar doesn't touch.
 const PAGE: Rect = Rect {
@@ -35,9 +54,6 @@ const PAGE: Rect = Rect {
 /// The widths in CSS pixels that pages are laid out at, SHIFT with + and − going through them:
 /// Chromium shrinks the page to the screen's 320.
 const WIDTHS: [i16; 5] = [320, 480, 640, 960, 1280];
-/// Links that would open a new tab open in this one.
-const SAME_TAB: &str = "addEventListener('click',e=>{let a=e.target.closest&&e.target.\
-                        closest('a[target]');if(a)a.target='_self'},true);open=u=>{location.href=u}";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Quality {
@@ -45,17 +61,24 @@ enum Quality {
     Balanced,
     Sharp,
     Lossless,
+    Auto,
 }
 
 impl Quality {
-    const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::Sharp, Self::Lossless];
+    const ALL: [Self; 5] = [
+        Self::Fast,
+        Self::Balanced,
+        Self::Sharp,
+        Self::Lossless,
+        Self::Auto,
+    ];
 
     fn stored() -> Self {
         librecalc_abi::store_get(QUALITY)
             .ok()
             .and_then(|bytes| Self::ALL.get(usize::from(*bytes.first()?)))
             .copied()
-            .unwrap_or(Self::Balanced)
+            .unwrap_or(Self::Auto)
     }
 
     fn label(self) -> &'static str {
@@ -64,6 +87,7 @@ impl Quality {
             Self::Balanced => "browser.quality_balanced",
             Self::Sharp => "browser.quality_sharp",
             Self::Lossless => "browser.quality_lossless",
+            Self::Auto => "browser.quality_auto",
         }
     }
 
@@ -74,13 +98,22 @@ impl Quality {
                 r#"{{"format":"jpeg","quality":{}}}"#,
                 match self {
                     Self::Fast => 60,
-                    Self::Balanced => 85,
+                    Self::Balanced | Self::Auto => 85,
                     _ => 100,
                 }
             ),
         }
     }
 
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Sharp => "sharp",
+            Self::Lossless => "lossless",
+            Self::Auto => "auto",
+        }
+    }
     fn stream(self) -> String {
         let mut params = self.params();
         params.pop();
@@ -106,6 +139,69 @@ fn draw_frame(data: &[u8], pointer: &mut pointer::Pointer) -> Option<()> {
     }
 }
 
+#[derive(Clone)]
+struct Tab {
+    target: String,
+    session: String,
+    title: String,
+    url: String,
+    width: i16,
+    mobile: bool,
+}
+
+#[derive(Default)]
+struct Stats {
+    last: u64,
+    interval: u64,
+    bytes: usize,
+    peak_bytes: usize,
+    transfer: u64,
+    decode: u64,
+    dirty: usize,
+    lossy: bool,
+    receive_start: u64,
+    input: u64,
+    response: u64,
+}
+impl Stats {
+    fn painted(&mut self, start: u64, size: usize, dirty: usize, lossy: bool) {
+        let end = now();
+        let interval = end.saturating_sub(self.last);
+        self.interval = if self.last == 0 || interval > 1_000_000 {
+            0
+        } else if self.interval == 0 {
+            interval
+        } else {
+            (self.interval * 3 + interval) / 4
+        };
+        self.last = end;
+        self.transfer = start.saturating_sub(self.receive_start);
+        self.decode = end.saturating_sub(start);
+        self.bytes = size;
+        self.peak_bytes = self.peak_bytes.max(size);
+        self.dirty = dirty;
+        self.lossy = lossy;
+        if self.input != 0 {
+            self.response = end.saturating_sub(self.input);
+            self.input = 0;
+        }
+    }
+    fn fps(&self) -> u64 {
+        if self.interval == 0 || now().saturating_sub(self.last) > 1_000_000 {
+            0
+        } else {
+            1_000_000 / self.interval
+        }
+    }
+    fn rate(&self) -> u64 {
+        if self.transfer == 0 {
+            0
+        } else {
+            self.bytes as u64 * 1_000_000 / self.transfer / 1024
+        }
+    }
+}
+
 struct Browser {
     socket: net::Socket,
     session: String,
@@ -116,128 +212,379 @@ struct Browser {
     loading: bool,
     quality: Quality,
     capture: Option<u32>,
+    title_request: Option<u32>,
     /// The last frame, to draw the page again after a menu.
     frame: Vec<u8>,
     /// The width the page is laid out at, one of `WIDTHS`.
     width: i16,
+    mobile: bool,
+    supersample: bool,
+    private: bool,
+    enhanced: bool,
+    paused: bool,
+    epoch: u32,
+    base: u32,
+    agent: String,
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    stats: Stats,
+    overlay: bool,
+    effective_quality: Quality,
+    last_input: u64,
 }
 
 impl Browser {
     fn connect(url: &str) -> Result<Browser, &'static str> {
-        /// The value at `path` in the first message that passes `test`.
-        fn find(
-            socket: &mut net::Socket,
-            test: impl Fn(&str) -> bool,
-            path: &[&str],
-        ) -> Result<String, &'static str> {
-            let deadline = net::deadline(10);
-            loop {
-                let Some(message) = socket.receive()? else {
-                    net::wait(deadline)?;
-                    continue;
-                };
-                let message = core::str::from_utf8(&message).unwrap_or("");
-                if test(message) {
-                    return json(message, path)
-                        .map(String::from)
-                        .ok_or("browser.not_chromium");
-                }
-            }
-        }
         let (host, user) = (stored(HOST), stored(USER));
         if host.is_empty() {
             return Err("browser.no_server");
         }
-        let login = match user.is_empty() {
-            true => String::new(),
-            false => format!("{user}:{}", stored(PASSWORD)),
+        let login = if user.is_empty() {
+            String::new()
+        } else {
+            format!("{user}:{}", stored(PASSWORD))
         };
-        // browserless closes sessions after its TIMEOUT unless they ask for longer, and starts the
-        // browser with this window size when asked (`launch`, as JSON).
         let separator = if host.contains('?') { '&' } else { '?' };
         let launch = "%7B%22args%22%3A%5B%22--window-size%3D320%2C216%22%5D%7D";
         let address = format!("{host}{separator}timeout=3600000&launch={launch}");
-        let mut socket = net::Socket::open(&address, &login)?;
-        // The screencast shows the tab's whole window. Only the first tab's window has the size
-        // the browser started with: tabs made over DevTools open at 800 × 600.
-        socket
-            .send(r#"{"id":1,"method":"Target.setDiscoverTargets","params":{"discover":true}}"#)?;
-        let page = |message: &str| {
-            json(message, &["method"]) == Some("Target.targetCreated")
-                && json(message, &["params", "targetInfo", "type"]) == Some("page")
-        };
-        let target = find(&mut socket, page, &["params", "targetInfo", "targetId"])?;
-        socket.send(&format!(
-            r#"{{"id":2,"method":"Target.attachToTarget","params":{{"targetId":"{target}","flatten":true}}}}"#
-        ))?;
-        let attached = |message: &str| json(message, &["id"]) == Some("2");
-        let session = find(&mut socket, attached, &["result", "sessionId"])?;
-        socket.send(r#"{"id":3,"method":"Browser.getVersion"}"#)?;
-        let version = |message: &str| json(message, &["id"]) == Some("3");
-        let agent = find(&mut socket, version, &["result", "userAgent"])?;
+        let socket = net::Socket::open(&address, &login)?;
+        let mobile = enabled(MOBILE, true);
+        let private = enabled(PRIVATE, false);
+        let quality = Quality::stored();
+        let width = if mobile { WIDTHS[0] } else { WIDTHS[2] };
         let mut browser = Browser {
             socket,
-            session,
-            target,
-            id: 3,
+            session: String::new(),
+            target: String::new(),
+            id: 0,
             title: String::new(),
             url: String::from(url),
             loading: true,
-            quality: Quality::stored(),
+            quality,
             capture: None,
+            title_request: None,
             frame: Vec::new(),
-            width: WIDTHS[2],
+            width,
+            mobile,
+            supersample: enabled(SUPERSAMPLE, true),
+            private,
+            enhanced: false,
+            paused: true,
+            epoch: 0,
+            base: 0,
+            agent: String::new(),
+            tabs: Vec::new(),
+            active_tab: 0,
+            stats: Stats::default(),
+            overlay: enabled(STATS, false),
+            effective_quality: Quality::Balanced,
+            last_input: 0,
         };
-        browser.zoom(WIDTHS[2])?;
-        // Some sites turn headless browsers away.
-        let agent = unescape(&agent).replace("HeadlessChrome", "Chrome");
-        let agent = format!(r#"{{"userAgent":{}}}"#, quote(&agent));
-        browser.call("Emulation.setUserAgentOverride", &agent)?;
-        browser.call("Page.enable", "{}")?;
-        let script = format!(r#"{{"source":{}}}"#, quote(SAME_TAB));
-        browser.call("Page.addScriptToEvaluateOnNewDocument", &script)?;
-        browser.call("Page.startScreencast", &browser.quality.stream())?;
+        browser.root("LibreCalc.getCapabilities", "{}")?;
+        let response = browser.response()?;
+        browser.enhanced = json(&response, &["result", "version"]) == Some("1");
+        if browser.enhanced {
+            browser.root(
+                "LibreCalc.openSession",
+                &format!(r#"{{"private":{private}}}"#),
+            )?;
+            let result = browser.response()?;
+            if json(&result, &["result", "version"]) != Some("1") {
+                return Err("browser.cant_connect");
+            }
+        }
+        browser.root("Browser.getVersion", "{}")?;
+        let response = browser.response()?;
+        browser.agent =
+            unescape(json(&response, &["result", "userAgent"]).ok_or("browser.not_chromium")?)
+                .replace("HeadlessChrome", "Chrome");
+        browser.root("Target.setDiscoverTargets", r#"{"discover":true}"#)?;
+        let target = browser.find(|message| {
+            json(message, &["method"]) == Some("Target.targetCreated")
+                && json(message, &["params", "targetInfo", "type"]) == Some("page")
+        })?;
+        browser.target = String::from(
+            json(&target, &["params", "targetInfo", "targetId"]).ok_or("browser.not_chromium")?,
+        );
+        browser.attach()?;
+        browser.tabs.push(browser.snapshot());
+        browser.configure_tab()?;
         browser.go(url)?;
         Ok(browser)
     }
 
+    fn find(&mut self, test: impl Fn(&str) -> bool) -> Result<String, &'static str> {
+        let deadline = net::deadline(15);
+        loop {
+            net::wait(deadline)?;
+            if let Some(message) = self.socket.receive()? {
+                if let Ok(text) = core::str::from_utf8(&message) {
+                    if test(text) {
+                        return Ok(String::from(text));
+                    }
+                }
+            }
+        }
+    }
+    fn response(&mut self) -> Result<String, &'static str> {
+        let id = self.id;
+        self.find(|text| json(text, &["id"]).and_then(|id| id.parse().ok()) == Some(id))
+    }
+    fn root(&mut self, method: &str, params: &str) -> Result<(), &'static str> {
+        self.id += 1;
+        self.socket.send(&format!(
+            r#"{{"id":{},"method":"{method}","params":{params}}}"#,
+            self.id
+        ))
+    }
     fn call(&mut self, method: &str, params: &str) -> Result<(), &'static str> {
         self.id += 1;
-        let (id, session) = (self.id, &self.session);
-        let message = format!(
-            r#"{{"id":{id},"sessionId":"{session}","method":"{method}","params":{params}}}"#
-        );
-        self.socket.send(&message)
+        self.socket.send(&format!(
+            r#"{{"id":{},"sessionId":"{}","method":"{method}","params":{params}}}"#,
+            self.id, self.session
+        ))
     }
-
-    fn set_quality(&mut self, quality: Quality) -> Result<(), &'static str> {
-        if self.quality == quality {
-            return Ok(());
-        }
-        self.call("Page.stopScreencast", "{}")?;
-        self.call("Page.startScreencast", &quality.stream())?;
-        // A static page may not produce a new screencast frame until its next repaint.
-        self.call("Page.captureScreenshot", &quality.params())?;
-        self.capture = Some(self.id);
-        self.quality = quality;
+    fn attach(&mut self) -> Result<(), &'static str> {
+        self.root(
+            "Target.attachToTarget",
+            &format!(r#"{{"targetId":{},"flatten":true}}"#, quote(&self.target)),
+        )?;
+        let response = self.response()?;
+        self.session =
+            String::from(json(&response, &["result", "sessionId"]).ok_or("browser.not_chromium")?);
         Ok(())
     }
-
+    fn snapshot(&self) -> Tab {
+        Tab {
+            target: self.target.clone(),
+            session: self.session.clone(),
+            title: self.title.clone(),
+            url: self.url.clone(),
+            width: self.width,
+            mobile: self.mobile,
+        }
+    }
+    fn save_tab(&mut self) {
+        self.tabs[self.active_tab] = self.snapshot();
+    }
+    fn configure_tab(&mut self) -> Result<(), &'static str> {
+        self.call("Page.enable", "{}")?;
+        self.call("Page.bringToFront", "{}")?;
+        self.metrics()?;
+        self.start_stream()
+    }
+    fn capture_params(&self, quality: Quality) -> String {
+        let mut params = quality.params();
+        if self.supersample {
+            params.pop();
+            let height = i32::from(self.width) * i32::from(PAGE.height) / 320;
+            params += &format!(
+                r#","clip":{{"x":0,"y":0,"width":{},"height":{height},"scale":0.5}}}}"#,
+                self.width
+            );
+        }
+        params
+    }
+    fn start_stream(&mut self) -> Result<(), &'static str> {
+        self.paused = false;
+        if self.enhanced {
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+            self.base = 0;
+            self.frame = Vec::new();
+            self.call(
+                "LibreCalc.configureStream",
+                &format!(
+                    r#"{{"epoch":{},"quality":"{}","supersampling":{}}}"#,
+                    self.epoch,
+                    self.quality.name(),
+                    self.supersample
+                ),
+            )
+        } else {
+            self.effective_quality = if self.quality == Quality::Auto {
+                Quality::Balanced
+            } else {
+                self.quality
+            };
+            self.call("Page.startScreencast", &self.effective_quality.stream())?;
+            self.call(
+                "Page.captureScreenshot",
+                &self.capture_params(self.effective_quality),
+            )?;
+            self.capture = Some(self.id);
+            Ok(())
+        }
+    }
+    fn stop_stream(&mut self) -> Result<(), &'static str> {
+        if self.paused {
+            return Ok(());
+        }
+        self.paused = true;
+        if self.enhanced {
+            self.call("LibreCalc.pauseStream", "{}")
+        } else {
+            self.call("Page.stopScreencast", "{}")
+        }
+    }
+    fn set_quality(&mut self, quality: Quality) -> Result<(), &'static str> {
+        if self.quality != quality {
+            self.stop_stream()?;
+            self.quality = quality;
+            self.start_stream()?;
+        }
+        Ok(())
+    }
+    fn refresh(&mut self) -> Result<(), &'static str> {
+        if self.enhanced {
+            self.base = 0;
+            self.call(
+                "LibreCalc.requestKeyframe",
+                &format!(r#"{{"epoch":{}}}"#, self.epoch),
+            )?;
+        }
+        Ok(())
+    }
+    fn activity(&mut self, active: bool) -> Result<(), &'static str> {
+        if active {
+            self.last_input = now();
+            self.stats.input = self.last_input;
+        }
+        if !self.enhanced && self.quality == Quality::Auto {
+            let target = if now().saturating_sub(self.last_input) < 250_000 {
+                Quality::Fast
+            } else {
+                Quality::Sharp
+            };
+            if target != self.effective_quality {
+                self.stop_stream()?;
+                self.effective_quality = target;
+                self.call("Page.startScreencast", &target.stream())?;
+                self.paused = false;
+                self.call("Page.captureScreenshot", &self.capture_params(target))?;
+                self.capture = Some(self.id);
+            }
+        }
+        Ok(())
+    }
+    fn switch_tab(&mut self, index: usize) -> Result<(), &'static str> {
+        if index == self.active_tab {
+            return Ok(());
+        }
+        self.stop_stream()?;
+        self.save_tab();
+        self.active_tab = index;
+        self.load_tab()
+    }
+    fn load_tab(&mut self) -> Result<(), &'static str> {
+        let tab = self.tabs[self.active_tab].clone();
+        self.target = tab.target;
+        self.session = tab.session;
+        self.title = tab.title;
+        self.url = tab.url;
+        self.width = tab.width;
+        self.mobile = tab.mobile;
+        self.loading = true;
+        self.frame = Vec::new();
+        self.capture = None;
+        self.title_request = None;
+        if self.session.is_empty() {
+            self.attach()?;
+        }
+        self.configure_tab()?;
+        self.save_tab();
+        Ok(())
+    }
+    fn new_tab(&mut self, url: &str) -> Result<(), &'static str> {
+        if self.tabs.len() >= MAX_TABS {
+            return Ok(());
+        }
+        self.stop_stream()?;
+        self.save_tab();
+        self.root("Target.createTarget", r#"{"url":"about:blank"}"#)?;
+        let response = self.response()?;
+        let target =
+            String::from(json(&response, &["result", "targetId"]).ok_or("browser.not_chromium")?);
+        let mobile = enabled(MOBILE, true);
+        self.tabs.push(Tab {
+            target,
+            session: String::new(),
+            title: String::new(),
+            url: String::from(url),
+            width: if mobile { 320 } else { 640 },
+            mobile,
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.load_tab()?;
+        self.go(url)
+    }
+    fn close_tab(&mut self, index: usize) -> Result<(), &'static str> {
+        if self.tabs.len() == 1 {
+            return self.go(START);
+        }
+        let active = index == self.active_tab;
+        if active {
+            self.stop_stream()?;
+        }
+        let target = self.tabs.remove(index).target;
+        self.root(
+            "Target.closeTarget",
+            &format!(r#"{{"targetId":{}}}"#, quote(&target)),
+        )?;
+        if index < self.active_tab {
+            self.active_tab -= 1;
+        }
+        if active {
+            self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+            self.load_tab()?;
+        }
+        Ok(())
+    }
     fn go(&mut self, url: &str) -> Result<(), &'static str> {
         self.call("Page.navigate", &format!(r#"{{"url":{}}}"#, quote(url)))
     }
 
     /// Lays the page out `width` CSS pixels wide, which Chromium shrinks to the screen.
-    fn zoom(&mut self, width: i16) -> Result<(), &'static str> {
-        self.width = width;
+    fn metrics(&mut self) -> Result<(), &'static str> {
+        let width = self.width;
         let height = i32::from(width) * i32::from(PAGE.height) / 320;
-        let scale = 320.0 / f32::from(width);
+        let scale = 320.0 / f32::from(width) * if self.supersample { 2.0 } else { 1.0 };
+        let mobile = self.mobile;
+        let agent = if mobile {
+            let version = self
+                .agent
+                .split("Chrome/")
+                .nth(1)
+                .and_then(|value| value.split(' ').next())
+                .unwrap_or("130.0.0.0");
+            format!(
+                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{version} Mobile Safari/537.36"
+            )
+        } else {
+            self.agent.clone()
+        };
+        self.call(
+            "Emulation.setUserAgentOverride",
+            &format!(r#"{{"userAgent":{}}}"#, quote(&agent)),
+        )?;
         let metrics = format!(
-            r#"{{"width":{width},"height":{height},"deviceScaleFactor":{scale},"mobile":false}}"#
+            r#"{{"width":{width},"height":{height},"deviceScaleFactor":{scale},"mobile":{mobile}}}"#
         );
         self.call("Emulation.setDeviceMetricsOverride", &metrics)
     }
-
+    fn zoom(&mut self, width: i16) -> Result<(), &'static str> {
+        self.width = width;
+        self.metrics()?;
+        self.refresh()
+    }
+    fn toggle_mobile(&mut self) -> Result<(), &'static str> {
+        self.mobile = !self.mobile;
+        self.width = if self.mobile { 320 } else { 640 };
+        save_flag(MOBILE, self.mobile);
+        self.stop_stream()?;
+        self.metrics()?;
+        self.start_stream()?;
+        self.call("Page.reload", "{}")
+    }
     /// A length on the screen in the page's CSS pixels.
     fn css(&self, pixels: i16) -> i32 {
         i32::from(pixels) * i32::from(self.width) / 320
@@ -409,11 +756,29 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             0 => String::new(),
             resent => format!(" (USB {resent})"),
         };
-        ui.status_bar(&format!("{}{loading}{resent}", browser.title));
+        let status = if browser.overlay {
+            format!(
+                "{} FPS {}K {}ms{}",
+                browser.stats.fps(),
+                browser.stats.bytes / 1024,
+                browser.stats.decode / 1000,
+                resent
+            )
+        } else {
+            format!("{}{loading}{resent}", browser.title)
+        };
+        ui.status_bar(&status);
         frames += 1;
         if frames == 1 {
             if back {
                 ui.transition(false);
+            }
+            if browser.paused {
+                if let Err(why) = browser.start_stream() {
+                    result = Some(Err(why));
+                    ui.exit(0);
+                    return;
+                }
             }
             ui.repaint_after(0);
             return;
@@ -428,7 +793,7 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             text.push_str(typed);
         }
         if ui.take(Key::Toolbox) {
-            result = Some(Ok(()));
+            result = Some(browser.stop_stream());
             ui.exit(0);
             return;
         }
@@ -445,6 +810,16 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
         let arrows = [Key::Left, Key::Right, Key::Up, Key::Down].map(|key| ui.take(key));
         let repeats = ui.repeats();
         let outcome = (|| -> Result<bool, &'static str> {
+            browser.activity(
+                !text.is_empty()
+                    || back
+                    || ok
+                    || exe
+                    || backspace
+                    || plus
+                    || minus
+                    || arrows.contains(&true),
+            )?;
             if !text.is_empty() {
                 browser.call(
                     "Input.insertText",
@@ -496,13 +871,67 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     browser.mouse("mouseMoved", pointer.position, "")?;
                 }
             }
+            if !browser.socket.busy() {
+                browser.stats.receive_start = now();
+            }
             let message = browser.socket.receive()?;
             let busy = message.is_some() || browser.socket.busy();
             let Some(mut message) = message else {
                 return Ok(busy);
             };
+            let received_size = message.len();
+            let decode_start = now();
+            if message.starts_with(b"LCF1") {
+                if let Some(frame) = stream::Frame::parse(&message) {
+                    if frame.epoch != browser.epoch {
+                        return Ok(busy);
+                    }
+                    if frame.base == 0 || frame.base == browser.base && browser.base != 0 {
+                        let drawn = frame.draw(&message, PAGE, |rect, pixels| {
+                            pointer.composite(rect, pixels);
+                            let _ = librecalc_abi::display_push_rect(rect, pixels);
+                        });
+                        if let Some(dirty) = drawn {
+                            browser.base = frame.sequence;
+                            browser.stats.painted(
+                                decode_start,
+                                received_size,
+                                dirty,
+                                frame.is_jpeg(&message),
+                            );
+                            browser.call(
+                                "LibreCalc.ackFrame",
+                                &format!(
+                                    r#"{{"epoch":{},"sequence":{}}}"#,
+                                    frame.epoch, frame.sequence
+                                ),
+                            )?;
+                            return Ok(busy);
+                        }
+                    }
+                }
+                browser.refresh()?;
+                return Ok(busy);
+            }
             let text = core::str::from_utf8(&message).unwrap_or("");
             let target = Some(browser.target.as_str());
+            if browser.title_request.is_some()
+                && json(text, &["id"]).and_then(|id| id.parse::<u32>().ok())
+                    == browser.title_request
+            {
+                browser.title_request = None;
+                if let Some(title) = json(text, &["result", "result", "value"]) {
+                    let title = unescape(title);
+                    if !title.is_empty() {
+                        browser.title = title;
+                        browser.save_tab();
+                    }
+                    if !browser.private {
+                        records::record(&browser.title, &browser.url);
+                    }
+                }
+                return Ok(busy);
+            }
             if browser.capture.is_some()
                 && json(text, &["id"]).and_then(|id| id.parse::<u32>().ok()) == browser.capture
             {
@@ -515,6 +944,12 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     message.truncate(length);
                     browser.frame = message;
                     draw_frame(&browser.frame, &mut pointer).ok_or("browser.frame_too_large")?;
+                    browser.stats.painted(
+                        decode_start,
+                        received_size,
+                        90,
+                        browser.frame.starts_with(b"\xff\xd8"),
+                    );
                 }
                 return Ok(busy);
             }
@@ -524,6 +959,13 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                         r#"{{"sessionId":{}}}"#,
                         json(text, &["params", "sessionId"]).unwrap_or("0")
                     );
+                    if let Some(session) = json(text, &["sessionId"]) {
+                        if session != browser.session {
+                            browser.id += 1;
+                            browser.socket.send(&format!(r#"{{"id":{},"sessionId":{},"method":"Page.screencastFrameAck","params":{ack}}}"#, browser.id, quote(session)))?;
+                            return Ok(busy);
+                        }
+                    }
                     let data = json(text, &["params", "data"]).ok_or("browser.not_chromium")?;
                     let start = data.as_ptr() as usize - text.as_ptr() as usize;
                     let end = start + data.len();
@@ -532,22 +974,116 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     message.truncate(length);
                     browser.frame = message;
                     draw_frame(&browser.frame, &mut pointer).ok_or("browser.frame_too_large")?;
+                    browser.stats.painted(
+                        decode_start,
+                        received_size,
+                        90,
+                        browser.frame.starts_with(b"\xff\xd8"),
+                    );
                     browser.call("Page.screencastFrameAck", &ack)?;
                 }
-                Some("Target.targetInfoChanged")
-                    if json(text, &["params", "targetInfo", "targetId"]) == target =>
+                Some("Target.targetCreated")
+                    if json(text, &["params", "targetInfo", "type"]) == Some("page") =>
                 {
+                    let id = json(text, &["params", "targetInfo", "targetId"]).unwrap_or("");
+                    if !id.is_empty() && !browser.tabs.iter().any(|tab| tab.target == id) {
+                        if browser.tabs.len() >= MAX_TABS {
+                            browser.root(
+                                "Target.closeTarget",
+                                &format!(r#"{{"targetId":{}}}"#, quote(id)),
+                            )?;
+                        } else {
+                            let url = unescape(
+                                json(text, &["params", "targetInfo", "url"])
+                                    .unwrap_or("about:blank"),
+                            );
+                            let title = unescape(
+                                json(text, &["params", "targetInfo", "title"]).unwrap_or(""),
+                            );
+                            let mobile = browser.mobile;
+                            browser.tabs.push(Tab {
+                                target: String::from(id),
+                                session: String::new(),
+                                title,
+                                url,
+                                width: if mobile { 320 } else { 640 },
+                                mobile,
+                            });
+                            if json(text, &["params", "targetInfo", "openerId"]) == target {
+                                browser.switch_tab(browser.tabs.len() - 1)?;
+                                let _ = librecalc_abi::display_fill_rect(PAGE, 0xffff);
+                                pointer.show();
+                            }
+                        }
+                    }
+                }
+                Some("Target.targetInfoChanged") => {
+                    let id = json(text, &["params", "targetInfo", "targetId"]).unwrap_or("");
                     let info = |field| {
                         unescape(json(text, &["params", "targetInfo", field]).unwrap_or(""))
                     };
-                    (browser.title, browser.url) = (info("title"), info("url"));
+                    if id == browser.target {
+                        let url = info("url");
+                        let title = info("title");
+                        if url != browser.url && !browser.private {
+                            records::record(&title, &url);
+                        }
+                        browser.url = url;
+                        browser.title = title;
+                        browser.save_tab();
+                    } else if let Some(tab) = browser.tabs.iter_mut().find(|tab| tab.target == id) {
+                        tab.title = info("title");
+                        tab.url = info("url");
+                    }
+                }
+                Some("Target.targetDestroyed") => {
+                    let id = json(text, &["params", "targetId"]).unwrap_or("");
+                    if let Some(index) = browser.tabs.iter().position(|tab| tab.target == id) {
+                        let active = index == browser.active_tab;
+                        browser.tabs.remove(index);
+                        if browser.tabs.is_empty() {
+                            return Err("browser.closed");
+                        }
+                        if index < browser.active_tab {
+                            browser.active_tab -= 1;
+                        }
+                        if active {
+                            let _ = browser.stop_stream();
+                            browser.active_tab = browser.active_tab.min(browser.tabs.len() - 1);
+                            browser.load_tab()?;
+                            let _ = librecalc_abi::display_fill_rect(PAGE, 0xffff);
+                            pointer.show();
+                        }
+                    }
+                }
+                Some("Page.loadEventFired")
+                    if json(text, &["sessionId"]) == Some(browser.session.as_str()) =>
+                {
+                    browser.loading = false;
+                    browser.call(
+                        "Runtime.evaluate",
+                        r#"{"expression":"document.title","returnByValue":true}"#,
+                    )?;
+                    browser.title_request = Some(browser.id);
                 }
                 Some(event @ ("Page.frameStartedLoading" | "Page.frameStoppedLoading"))
                     if json(text, &["params", "frameId"]) == target =>
                 {
                     browser.loading = event == "Page.frameStartedLoading";
+                    if !browser.loading && !browser.private {
+                        records::record(&browser.title, &browser.url);
+                    }
                 }
-                Some("Target.detachedFromTarget" | "Inspector.detached") => {
+                Some("Target.detachedFromTarget") => {
+                    let detached = json(text, &["params", "sessionId"]).unwrap_or("");
+                    if let Some(tab) = browser.tabs.iter_mut().find(|tab| tab.session == detached) {
+                        tab.session.clear();
+                    }
+                    // Target destruction follows a page-initiated close; handle it there.
+                }
+                Some("Inspector.detached")
+                    if json(text, &["sessionId"]) == Some(browser.session.as_str()) =>
+                {
                     return Err("browser.closed");
                 }
                 _ => {}
@@ -667,6 +1203,237 @@ fn wifi() -> bool {
     }
 }
 
+fn pick(title: &str, items: &[(&str, &str)]) -> Option<usize> {
+    let mut selected = None;
+    graphite_ui::run(|ui| {
+        if ui.take(Key::Back) || ui.take(Key::Toolbox) {
+            ui.exit(0);
+        }
+        ui.status_bar(title);
+        ui.column()
+            .scroll()
+            .grow(1)
+            .padding(10, 6)
+            .gap(6)
+            .show(|ui| {
+                for (index, (label, detail)) in items.iter().enumerate() {
+                    if ui.list_row(Icon::CircleDashed, label, detail).clicked {
+                        selected = Some(index);
+                        ui.exit(0);
+                    }
+                }
+            });
+    });
+    selected
+}
+fn library(browser: &mut Browser, history: bool) -> Result<(), &'static str> {
+    let s = Lang::current();
+    let mut entries = if history {
+        records::history()
+    } else {
+        records::bookmarks()
+    };
+    const PAGE_ENTRIES: usize = 12;
+    let mut offset = 0;
+    loop {
+        let end = (offset + PAGE_ENTRIES).min(entries.len());
+        let mut rows: Vec<(&str, &str)> = entries[offset..end]
+            .iter()
+            .map(|entry| {
+                (
+                    if entry.title.is_empty() {
+                        entry.url.as_str()
+                    } else {
+                        entry.title.as_str()
+                    },
+                    "",
+                )
+            })
+            .collect();
+        rows.insert(
+            0,
+            (
+                s.t(if history {
+                    "browser.clear_history"
+                } else {
+                    "browser.add_bookmark"
+                }),
+                "",
+            ),
+        );
+        let previous = (offset > 0).then_some(rows.len());
+        if previous.is_some() {
+            rows.push((s.t("browser.previous_page"), ""));
+        }
+        let next = (end < entries.len()).then_some(rows.len());
+        if next.is_some() {
+            rows.push((s.t("browser.next_page"), ""));
+        }
+        let Some(choice) = pick(
+            s.t(if history {
+                "browser.history"
+            } else {
+                "browser.bookmarks"
+            }),
+            &rows,
+        ) else {
+            return Ok(());
+        };
+        if Some(choice) == previous {
+            offset -= PAGE_ENTRIES;
+            continue;
+        }
+        if Some(choice) == next {
+            offset += PAGE_ENTRIES;
+            continue;
+        }
+        if choice == 0 {
+            if history {
+                if pick(
+                    s.t("browser.clear_history"),
+                    &[
+                        (s.t("browser.cancel"), ""),
+                        (s.t("browser.clear_history"), ""),
+                    ],
+                ) == Some(1)
+                {
+                    records::clear_history();
+                    entries.clear();
+                    offset = 0;
+                }
+            } else {
+                if !records::add_bookmark(&browser.title, &browser.url) {
+                    let _ = pick(s.t("browser.bookmark_failed"), &[(s.t("browser.ok"), "")]);
+                }
+                entries = records::bookmarks();
+                offset = 0;
+            }
+            continue;
+        }
+        let index = offset + choice - 1;
+        if history {
+            return browser.go(&entries[index].url);
+        }
+        let options = [
+            (s.t("browser.open"), ""),
+            (s.t("browser.rename"), ""),
+            (s.t("browser.delete"), ""),
+        ];
+        match pick(&entries[index].title, &options) {
+            Some(0) => return browser.go(&entries[index].url),
+            Some(1) => {
+                let mut value = [(s.t("browser.rename"), entries[index].title.clone())];
+                if fields(s.t("browser.rename"), &mut value) {
+                    if let Some(entry) = records::Entry::new(&value[0].1, &entries[index].url) {
+                        entries[index] = entry;
+                        if !records::save_bookmarks(&entries) {
+                            let _ =
+                                pick(s.t("browser.bookmark_failed"), &[(s.t("browser.ok"), "")]);
+                            entries = records::bookmarks();
+                        }
+                    }
+                }
+            }
+            Some(2) => {
+                entries.remove(index);
+                if !records::save_bookmarks(&entries) {
+                    let _ = pick(s.t("browser.bookmark_failed"), &[(s.t("browser.ok"), "")]);
+                    entries = records::bookmarks();
+                }
+                if offset >= entries.len() {
+                    offset = offset.saturating_sub(PAGE_ENTRIES);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn tabs(browser: &mut Browser) -> Result<(), &'static str> {
+    let s = Lang::current();
+    browser.save_tab();
+    let mut rows: Vec<(&str, &str)> = browser
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(index, tab)| {
+            (
+                if tab.title.is_empty() {
+                    tab.url.as_str()
+                } else {
+                    tab.title.as_str()
+                },
+                if index == browser.active_tab {
+                    "▶"
+                } else {
+                    ""
+                },
+            )
+        })
+        .collect();
+    if browser.tabs.len() < MAX_TABS {
+        rows.push((s.t("browser.new_tab"), ""));
+    }
+    let Some(index) = pick(s.t("browser.tabs"), &rows) else {
+        return Ok(());
+    };
+    if index == browser.tabs.len() {
+        return browser.new_tab(START);
+    }
+    match pick(
+        rows[index].0,
+        &[(s.t("browser.open"), ""), (s.t("browser.close_tab"), "")],
+    ) {
+        Some(0) => browser.switch_tab(index),
+        Some(1) => browser.close_tab(index),
+        _ => Ok(()),
+    }
+}
+fn performance(browser: &mut Browser) {
+    let s = Lang::current();
+    let stats = &browser.stats;
+    let fps = format!("{} FPS", stats.fps());
+    let bytes = format!("{} B", stats.bytes);
+    let peak = format!("{} B", stats.peak_bytes);
+    let rate = format!("{} KiB/s", stats.rate());
+    let transfer = format!("{} ms", stats.transfer / 1000);
+    let decode = format!("{} ms", stats.decode / 1000);
+    let input = format!("{} ms", stats.response / 1000);
+    let dirty = format!("{}%", stats.dirty * 100 / 90);
+    let resent = format!(
+        "{}",
+        net::RESENT.load(core::sync::atomic::Ordering::Relaxed)
+    );
+    let choices = [
+        (
+            s.t("browser.overlay"),
+            if browser.overlay { "ON" } else { "OFF" },
+        ),
+        ("FPS", fps.as_str()),
+        (s.t("browser.frame_bytes"), bytes.as_str()),
+        (s.t("browser.peak_frame"), peak.as_str()),
+        (s.t("browser.rate"), rate.as_str()),
+        (s.t("browser.transfer"), transfer.as_str()),
+        (s.t("browser.decode"), decode.as_str()),
+        (s.t("browser.input_latency"), input.as_str()),
+        (s.t("browser.changed"), dirty.as_str()),
+        (
+            s.t("browser.quality"),
+            if stats.lossy {
+                "JPEG"
+            } else if browser.enhanced {
+                "RGB565"
+            } else {
+                "PNG"
+            },
+        ),
+        ("USB", resent.as_str()),
+    ];
+    if pick(s.t("browser.performance"), &choices) == Some(0) {
+        browser.overlay = !browser.overlay;
+        save_flag(STATS, browser.overlay);
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Action {
     Close,
@@ -675,12 +1442,24 @@ enum Action {
     Forward,
     Reload,
     Quality,
+    Tabs,
+    Bookmarks,
+    History,
+    Mobile,
+    Supersample,
+    Private,
+    Performance,
+    ClearData,
     Wifi,
     Server,
 }
 
 fn main() -> u32 {
-    let mut url = String::from(START);
+    let mut url = if enabled(PRIVATE, false) {
+        String::from(START)
+    } else {
+        records::last_url().unwrap_or_else(|| String::from(START))
+    };
     let mut browser: Option<Browser> = None;
     let mut problem = None;
     let mut network = String::new();
@@ -733,15 +1512,47 @@ fn main() -> u32 {
                             (Icon::Globe, "browser.address", Action::Address),
                             (Icon::ArrowRight, "browser.forward", Action::Forward),
                             (Icon::RotateCw, "browser.reload", Action::Reload),
+                            (Icon::Folder, "browser.tabs", Action::Tabs),
+                            (Icon::Globe, "browser.bookmarks", Action::Bookmarks),
+                            (Icon::Clock, "browser.history", Action::History),
+                            (Icon::Settings, "browser.mobile", Action::Mobile),
+                            (Icon::Settings, "browser.supersample", Action::Supersample),
+                            (Icon::Settings, "browser.performance", Action::Performance),
                         ],
                         None => &[(Icon::Globe, "browser.connect", Action::Connect)],
                     };
                     let image = (Icon::Settings, "browser.quality", Action::Quality);
                     let wifi = (Icon::Wifi, "browser.wifi", Action::Wifi);
+                    let privacy = (Icon::Lock, "browser.private", Action::Private);
+                    let clear = (Icon::Settings, "browser.clear_data", Action::ClearData);
                     let server = (Icon::Server, "browser.server", Action::Server);
-                    for &(icon, label, choice) in rows.iter().chain([&image, &wifi, &server]) {
+                    for &(icon, label, choice) in rows
+                        .iter()
+                        .chain([&image, &privacy, &clear, &wifi, &server])
+                    {
                         let value = match choice {
                             Action::Quality => s.t(quality.label()),
+                            Action::Mobile => {
+                                if browser.as_ref().is_some_and(|open| open.mobile) {
+                                    s.t("browser.mobile")
+                                } else {
+                                    s.t("browser.desktop")
+                                }
+                            }
+                            Action::Supersample => {
+                                if enabled(SUPERSAMPLE, true) {
+                                    "2x"
+                                } else {
+                                    "1x"
+                                }
+                            }
+                            Action::Private => {
+                                if enabled(PRIVATE, false) {
+                                    "ON"
+                                } else {
+                                    "OFF"
+                                }
+                            }
                             Action::Wifi => network.as_str(),
                             Action::Server => host.as_str(),
                             _ => "",
@@ -769,6 +1580,48 @@ fn main() -> u32 {
                 open.call("Runtime.evaluate", r#"{"expression":"history.forward()"}"#)
             }
             (Action::Reload, Some(open)) => open.call("Page.reload", "{}"),
+            (Action::Tabs, Some(open)) => tabs(open),
+            (Action::Bookmarks, Some(open)) => library(open, false),
+            (Action::History, Some(open)) => library(open, true),
+            (Action::Mobile, Some(open)) => open.toggle_mobile(),
+            (Action::Supersample, Some(open)) => {
+                open.supersample = !open.supersample;
+                save_flag(SUPERSAMPLE, open.supersample);
+                open.stop_stream()
+                    .and_then(|_| open.metrics())
+                    .and_then(|_| open.start_stream())
+            }
+            (Action::Private, _) => {
+                save_flag(PRIVATE, !enabled(PRIVATE, false));
+                url = String::from(START);
+                Err("")
+            }
+            (Action::Performance, Some(open)) => {
+                performance(open);
+                Ok(())
+            }
+            (Action::ClearData, open) => {
+                if pick(
+                    s.t("browser.clear_data"),
+                    &[(s.t("browser.cancel"), ""), (s.t("browser.clear_data"), "")],
+                ) == Some(1)
+                {
+                    records::clear_history();
+                    if let Some(open) = open {
+                        if open.enhanced {
+                            let _ = open.root("LibreCalc.clearProfile", "{}");
+                            let _ = open.response();
+                        } else {
+                            let _ = open.call("Network.clearBrowserCookies", "{}");
+                            let _ = open.call("Network.clearBrowserCache", "{}");
+                        }
+                    }
+                    url = String::from(START);
+                    Err("")
+                } else {
+                    Ok(())
+                }
+            }
             (Action::Quality, open) => {
                 let mut selected = None;
                 graphite_ui::run(|ui| {
