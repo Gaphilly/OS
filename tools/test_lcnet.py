@@ -17,6 +17,11 @@ import zlib
 from unittest.mock import patch
 
 import lcnet
+import lcgateway
+from PIL import Image
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from websockets.sync.client import connect
+from websockets.exceptions import InvalidStatus
 
 
 class Client:
@@ -24,6 +29,7 @@ class Client:
         self.protocol = protocol
         self.buffer = bytearray()
         self.handle = 0
+        self.images = []
 
     def request(self, command, data=b"", handle=0):
         packet = b"LCNT" + struct.pack("<BBI", command, handle, len(data)) + data
@@ -63,8 +69,8 @@ class Client:
         del self.buffer[:count]
         return data
 
-    def upgrade(self):
-        self.send(b"GET /?timeout=3600000&launch=ignored HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    def upgrade(self, path="/?timeout=3600000&launch=ignored"):
+        self.send((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         deadline = time.monotonic() + 10
         while b"\r\n\r\n" not in self.buffer:
             self.fill(deadline)
@@ -84,8 +90,7 @@ class Client:
             command["sessionId"] = session
         self.frame(1, json.dumps(command).encode())
 
-    def message(self, test, seconds=15):
-        deadline = time.monotonic() + seconds
+    def packet(self, deadline):
         message = bytearray()
         while time.monotonic() < deadline:
             first, second = self.read(2, deadline)
@@ -100,16 +105,37 @@ class Client:
                 continue
             message.extend(payload)
             if first & 128:
-                decoded = json.loads(message)
-                message.clear()
-                if test(decoded):
-                    return decoded
+                return bytes(message)
+        raise TimeoutError("expected WebSocket message not received")
+
+    def message(self, test, seconds=15):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            packet = self.packet(deadline)
+            if packet.startswith(b"LCF1"):
+                self.images.append(packet)
+                continue
+            decoded = json.loads(packet)
+            if test(decoded):
+                return decoded
         raise TimeoutError("expected CDP message not received")
+
+    def image(self, seconds=15):
+        if self.images:
+            return self.images.pop(0)
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            packet = self.packet(deadline)
+            if packet.startswith(b"LCF1"):
+                return packet
+        raise TimeoutError("expected enhanced frame not received")
 
 
 class BridgeTests(unittest.TestCase):
     def setUp(self):
-        self.network = lcnet.Network(shutil.which("chromium"))
+        self.profile = tempfile.TemporaryDirectory()
+        self.addCleanup(self.profile.cleanup)
+        self.network = lcnet.Network(shutil.which("chromium"), self.profile.name)
         self.protocol = lcnet.Protocol(self.network)
         self.client = Client(self.protocol)
         self.addCleanup(self.network.close)
@@ -181,6 +207,54 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(errors, [])
 
     @unittest.skipUnless(shutil.which("chromium"), "Chromium not installed")
+    def test_remote_gateway_over_generic_lcnt_socket(self):
+        gateway = lcgateway.Gateway(shutil.which("chromium"), self.profile.name, token="secret")
+        self.addCleanup(gateway.close)
+        c = self.client
+        c.open("127.0.0.1", gateway.port)
+        c.upgrade("/librecalc?token=secret&timeout=3600000&launch=ignored")
+        c.command(1, "LibreCalc.getCapabilities")
+        self.assertTrue(c.message(lambda m: m.get("id") == 1)["result"]["delta"])
+        c.command(2, "LibreCalc.openSession", {"private": True})
+        self.assertEqual(c.message(lambda m: m.get("id") == 2)["result"]["version"], 1)
+        self.assertEqual(c.request(0x14, handle=c.handle), (0, b""))
+
+    @unittest.skipUnless(shutil.which("chromium"), "Chromium not installed")
+    def test_enhanced_chromium_delta_and_tabs(self):
+        c = self.client
+        c.open("127.0.0.1", 9222)
+        c.upgrade()
+        def call(i, method, params=None, session=None):
+            c.command(i, method, params, session)
+            return c.message(lambda m: m.get("id") == i)["result"]
+        self.assertTrue(call(1, "LibreCalc.getCapabilities")["delta"])
+        call(2, "LibreCalc.openSession", {"private": True})
+        targets = call(3, "Target.getTargets")["targetInfos"]
+        target = next(t["targetId"] for t in targets if t["type"] == "page")
+        session = call(4, "Target.attachToTarget", {"targetId": target, "flatten": True})["sessionId"]
+        call(5, "Page.enable", session=session)
+        call(6, "Emulation.setDeviceMetricsOverride", {"width": 320, "height": 216, "deviceScaleFactor": 2, "mobile": True}, session)
+        c.command(7, "Page.navigate", {"url": "data:text/html,<meta name=viewport content='width=device-width'><body style='margin:0'><div id=p style='width:10px;height:10px;background:red'></div>"}, session)
+        c.message(lambda m: m.get("method") == "Page.loadEventFired")
+        call(8, "LibreCalc.configureStream", {"epoch": 1, "quality": "lossless", "supersampling": True}, session)
+        full = c.image()
+        _, epoch, seq, base, count = lcgateway.HEADER.unpack_from(full)
+        self.assertEqual((epoch, base, count), (1, 0, 90))
+        call(9, "LibreCalc.ackFrame", {"epoch": epoch, "sequence": seq}, session)
+        call(10, "Runtime.evaluate", {"expression": "document.querySelector('#p').style.background='blue'"}, session)
+        delta = c.image()
+        _, epoch, seq, base, count = lcgateway.HEADER.unpack_from(delta)
+        self.assertGreater(base, 0)
+        self.assertLess(count, 10)
+        self.assertLess(len(delta), len(full) / 2)
+        call(11, "LibreCalc.ackFrame", {"epoch": epoch, "sequence": seq}, session)
+        call(12, "LibreCalc.pauseStream", session=session)
+        other = call(13, "Target.createTarget", {"url": "about:blank"})["targetId"]
+        second = call(14, "Target.attachToTarget", {"targetId": other, "flatten": True})["sessionId"]
+        self.assertNotEqual(session, second)
+        call(15, "Target.closeTarget", {"targetId": other})
+
+    @unittest.skipUnless(shutil.which("chromium"), "Chromium not installed")
     def test_native_chromium(self):
         c = self.client
         c.open("127.0.0.1", 9222)
@@ -207,6 +281,116 @@ class BridgeTests(unittest.TestCase):
         result = c.message(lambda m: m.get("id") == 11)
         self.assertEqual(result["result"]["result"]["value"], "LibreCalc")
         self.assertEqual(c.request(0x14, handle=c.handle), (0, b""))
+
+
+class StreamTests(unittest.TestCase):
+    def test_adaptive_settle_and_delta(self):
+        stream = lcgateway.Stream()
+        stream.reset(9, 'auto')
+        white = Image.new('RGB', (320, 216), 'white')
+        stream.update(white)
+        start = time.monotonic()
+        frame = stream.frame(start)
+        self.assertEqual(lcgateway.PATCH.unpack_from(frame, lcgateway.HEADER.size)[4], lcgateway.JPEG)
+        self.assertIsNone(stream.frame(start + .5))  # one frame in flight
+        stream.ack(1)
+        frame = stream.frame(start + .5)
+        self.assertEqual(lcgateway.HEADER.unpack_from(frame)[3:], (0, 90))
+        stream.ack(2)
+        changed = white.copy()
+        changed.putpixel((3, 4), (0, 0, 0))
+        stream.update(changed)
+        delta = stream.frame(time.monotonic())
+        self.assertEqual(lcgateway.HEADER.unpack_from(delta)[3:], (2, 1))
+        self.assertLess(len(delta), len(frame) / 2)
+
+    def test_lossless_tiles_reconstruct_exact_rgb565(self):
+        stream = lcgateway.Stream()
+        stream.reset(2, 'lossless')
+        image = Image.new('RGB', (320, 216), (255, 0, 0))
+        output = bytearray(320 * 216 * 2)
+        def apply(message):
+            _, epoch, sequence, base, count = lcgateway.HEADER.unpack_from(message)
+            offset = lcgateway.HEADER.size
+            self.assertEqual(epoch, 2)
+            for _ in range(count):
+                x, y, w, h, codec, length = lcgateway.PATCH.unpack_from(message, offset)
+                offset += lcgateway.PATCH.size
+                data = message[offset:offset + length]; offset += length
+                if codec == lcgateway.ZLIB: data = zlib.decompress(data)
+                self.assertEqual(len(data), w * h * 2)
+                for row in range(h):
+                    start = ((y + row) * 320 + x) * 2
+                    output[start:start + w * 2] = data[row * w * 2:(row + 1) * w * 2]
+            self.assertEqual(offset, len(message))
+            stream.ack(sequence)
+            return base, count
+        stream.update(image)
+        self.assertEqual(apply(stream.frame(time.monotonic())), (0, 90))
+        self.assertEqual(output[:2], b'\x00\xf8')
+        changed = image.copy(); changed.putpixel((35, 25), (0, 255, 0))
+        stream.update(changed)
+        self.assertEqual(apply(stream.frame(time.monotonic())), (1, 1))
+        self.assertEqual(bytes(output), lcgateway.rgb565(changed))
+        stream.keyframe()
+        self.assertEqual(apply(stream.frame(time.monotonic())), (0, 90))
+        self.assertEqual(bytes(output), lcgateway.rgb565(changed))
+
+    @unittest.skipUnless(shutil.which('chromium'), 'Chromium not installed')
+    def test_profiles_and_token(self):
+        class Page(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200); self.end_headers(); self.wfile.write(b'<title>profile test</title>')
+            def log_message(self, *args): pass
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as profile:
+            gateway = lcgateway.Gateway(shutil.which('chromium'), profile, token='test-token')
+            self.addCleanup(gateway.close)
+            url = f'ws://127.0.0.1:{gateway.port}/librecalc'
+            with self.assertRaises(InvalidStatus):
+                with connect(url, proxy=None): pass
+            def session(private, value=None):
+                with connect(url + '?token=test-token', proxy=None, close_timeout=1) as ws:
+                    ident = 0
+                    def call(method, params=None, sid=None):
+                        nonlocal ident
+                        ident += 1
+                        msg = {'id': ident, 'method': method, 'params': params or {}}
+                        if sid: msg['sessionId'] = sid
+                        ws.send(json.dumps(msg))
+                        while True:
+                            response = json.loads(ws.recv(timeout=15))
+                            if response.get('id') == ident: return response['result']
+                    call('LibreCalc.openSession', {'private': private})
+                    targets = call('Target.getTargets')['targetInfos']
+                    target = next(t['targetId'] for t in targets if t['type'] == 'page')
+                    sid = call('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
+                    call('Page.enable', sid=sid)
+                    call('Page.navigate', {'url': f'http://127.0.0.1:{server.server_port}/'}, sid)
+                    for _ in range(25):
+                        result = call('Runtime.evaluate', {'expression': 'document.title', 'returnByValue': True}, sid)
+                        if result['result'].get('value') == 'profile test': break
+                        time.sleep(.1)
+                    if value: call('Runtime.evaluate', {'expression': f'document.cookie="session={value}; Max-Age=3600; Path=/"'}, sid)
+                    result = call('Runtime.evaluate', {'expression': 'document.cookie', 'returnByValue': True}, sid)['result']['value']
+                # The gateway closes Chromium before allowing the profile to be reopened.
+                self.assertTrue(gateway.lock.acquire(timeout=10)); gateway.lock.release()
+                return result
+            self.assertIn('session=normal', session(False, 'normal'))
+            self.assertIn('session=normal', session(False))
+            self.assertNotIn('session=normal', session(True))
+            self.assertIn('session=private', session(True, 'private'))
+            self.assertNotIn('session=private', session(True))
+            with connect(url + '?token=test-token', proxy=None, close_timeout=1) as ws:
+                ws.send(json.dumps({'id': 1, 'method': 'LibreCalc.clearProfile'}))
+                self.assertIn('result', json.loads(ws.recv(timeout=15)))
+            self.assertTrue(gateway.lock.acquire(timeout=10)); gateway.lock.release()
+            self.assertNotIn('session=normal', session(False))
+            gateway.close()
 
 
 if __name__ == "__main__":

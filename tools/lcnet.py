@@ -11,8 +11,7 @@ import signal
 import socket
 import ssl
 import struct
-import subprocess
-import tempfile
+import os
 import time
 import zlib
 
@@ -26,48 +25,9 @@ CHROME_HOST, CHROME_PORT = "127.0.0.1", 9222
 LOG = logging.getLogger("lcnet")
 
 
-class Chromium:
-    """A fresh headless browser for a local CDP connection."""
-
-    def __init__(self, executable):
-        self.profile = tempfile.TemporaryDirectory(prefix="lcnet-chromium-")
-        self.process = None
-        try:
-            self.process = subprocess.Popen([
-                executable, "--headless", "--remote-debugging-port=0",
-                "--remote-debugging-address=127.0.0.1",
-                f"--user-data-dir={self.profile.name}", "--window-size=320,216",
-                "--no-first-run", "--no-default-browser-check", "about:blank",
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            port_file = Path(self.profile.name) / "DevToolsActivePort"
-            end = time.monotonic() + 8
-            while time.monotonic() < end and self.process.poll() is None:
-                try:
-                    port, path = port_file.read_text().splitlines()[:2]
-                    self.port, self.path = int(port), path
-                    return
-                except (OSError, ValueError):
-                    time.sleep(0.05)
-            raise OSError("Chromium did not start its DevTools endpoint")
-        except BaseException:
-            self.close()
-            raise
-
-    def close(self):
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
-        self.profile.cleanup()
-
-
 class Connection:
-    def __init__(self, host, port, secure, chromium=None):
-        self.chromium = chromium
-        self.handshake = bytearray() if chromium else None
+    def __init__(self, host, port, secure, gateway=None):
+        self.gateway = gateway
         self.socket = socket.create_connection((host, port), timeout=5)
         try:
             if secure:
@@ -77,21 +37,6 @@ class Connection:
             raise
 
     def send(self, data):
-        if self.handshake is not None:
-            self.handshake.extend(data)
-            end = self.handshake.find(b"\r\n\r\n")
-            if end < 0:
-                if len(self.handshake) > 16384:
-                    raise OSError("oversized Chromium WebSocket handshake")
-                return
-            headers = self.handshake[:end].split(b"\r\n")
-            if not headers[0].startswith(b"GET "):
-                raise OSError("expected a Chromium WebSocket upgrade")
-            headers[0] = f"GET {self.chromium.path} HTTP/1.1".encode()
-            headers = [header for header in headers if not header.lower().startswith(b"host:")]
-            headers.insert(1, f"Host: 127.0.0.1:{self.chromium.port}".encode())
-            data = b"\r\n".join(headers) + b"\r\n\r\n" + self.handshake[end + 4:]
-            self.handshake = None
         self.socket.settimeout(5)
         self.socket.sendall(data)
 
@@ -106,13 +51,14 @@ class Connection:
 
     def close(self):
         self.socket.close()
-        if self.chromium:
-            self.chromium.close()
+        if self.gateway:
+            self.gateway.close()
 
 
 class Network:
-    def __init__(self, chromium):
+    def __init__(self, chromium, profile=None):
         self.chromium = chromium
+        self.profile = profile
         self.sockets = {}
         self.connected = True
 
@@ -187,18 +133,19 @@ class Network:
         if handle is None:
             return BAD_HANDLE, b""
         port = struct.unpack_from("<H", data, 1)[0]
-        chrome = None
+        gateway = None
         try:
             if not data[0] and (host, port) == (CHROME_HOST, CHROME_PORT):
-                chrome = Chromium(self.chromium)
-                port = chrome.port
-            self.sockets[handle] = Connection(host, port, bool(data[0]), chrome)
+                from lcgateway import Gateway, default_profile
+                gateway = Gateway(self.chromium, self.profile or default_profile())
+                port = gateway.port
+            self.sockets[handle] = Connection(host, port, bool(data[0]), gateway)
             LOG.info("opened socket %d to %s:%d", handle, host, port)
             return OK, bytes([handle])
         except OSError as error:
             LOG.warning("cannot connect to %s:%d: %s", host, port, error)
-            if chrome:
-                chrome.close()
+            if gateway:
+                gateway.close()
             return FAILED, b""
 
 
@@ -252,14 +199,14 @@ class Protocol:
             yield self.last_reply or self.reply(BAD_REQUEST)
 
 
-def serve_usb(usb, device, chromium):
-    network = Network(chromium)
+def serve_usb(usb, device, chromium, profile):
+    network = Network(chromium, profile)
     protocol = Protocol(network)
     try:
         try:
             if device.is_kernel_driver_active(0):
                 device.detach_kernel_driver(0)
-        except NotImplementedError:
+        except (NotImplementedError, usb.core.USBError):
             pass
         try:
             device.get_active_configuration()
@@ -282,15 +229,86 @@ def serve_usb(usb, device, chromium):
         usb.util.dispose_resources(device)
 
 
+def serve_emulator(host, port, chromium, profile):
+    from lcpy import UsbIpDevice, BULK_ENDPOINT
+    LOG.info("waiting for emulator USB/IP at %s:%d", host, port)
+    try:
+        while True:
+            network = Network(chromium, profile)
+            protocol = Protocol(network)
+            device = None
+            try:
+                device = UsbIpDevice(host, port)
+                LOG.info("emulator connected")
+                while True:
+                    packet = device.submit(BULK_ENDPOINT, True, length=PACKET)
+                    for reply in protocol.feed(packet):
+                        device.write(reply)
+            except (OSError, ConnectionError) as error:
+                LOG.debug("emulator reconnect: %s", error)
+                time.sleep(.5)
+            finally:
+                network.close()
+                if device is not None:
+                    device.socket.close()
+    except KeyboardInterrupt:
+        LOG.info("bridge stopped")
+
+
+def chromium_executable():
+    for name in ('chromium', 'google-chrome', 'chrome', 'chromium-browser'):
+        if executable := shutil.which(name):
+            return executable
+    if os.name == 'nt':
+        roots = [os.environ.get(name) for name in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA')]
+        for root in filter(None, roots):
+            for relative in ('Google/Chrome/Application/chrome.exe', 'Chromium/Application/chrome.exe'):
+                candidate = Path(root) / relative
+                if candidate.is_file(): return str(candidate)
+    elif __import__('sys').platform == 'darwin':
+        for candidate in ('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium'):
+            if Path(candidate).is_file(): return candidate
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--chromium", default=shutil.which("chromium") or shutil.which("google-chrome"),
+    parser.add_argument("--chromium", default=chromium_executable(),
                         help="path to the installed Chromium executable")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--profile", type=Path, help="dedicated persistent LibreCalc Chromium profile")
+    parser.add_argument("--gateway", action="store_true", help="serve the Chromium gateway for an ESP32")
+    parser.add_argument("--listen", default="127.0.0.1", help="gateway listening address")
+    parser.add_argument("--port", type=int, help="gateway or emulator port")
+    parser.add_argument("--emulator", action="store_true", help="use the emulator USB/IP transport")
+    parser.add_argument("--host", default="127.0.0.1", help="emulator USB/IP host")
     args = parser.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s: %(message)s")
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+    logging.getLogger("PIL").setLevel(logging.WARNING)
     if not args.chromium:
         parser.error("install Chromium or supply --chromium PATH")
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    if args.gateway:
+        from lcgateway import Gateway, default_profile
+        try:
+            gateway = Gateway(args.chromium, args.profile or default_profile(), args.listen,
+                              args.port or 9223, os.environ.get("LIBRECALC_GATEWAY_TOKEN"))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        LOG.info("gateway listening on %s:%d", args.listen, gateway.port)
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            gateway.close()
+        return
+    if args.emulator:
+        serve_emulator(args.host, args.port or 3240, args.chromium, args.profile)
+        return
     try:
         import usb.core
         import usb.util
@@ -298,8 +316,6 @@ def main():
         parser.error("PyUSB is required (python3 -m pip install pyusb)")
     LOG.info("Browser server: ws://%s:%d/ (leave username and password empty)", CHROME_HOST, CHROME_PORT)
     LOG.info("waiting for LibreCalc USB device %04x:%04x", VID, PID)
-    signal.signal(signal.SIGINT, signal.default_int_handler)
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         while True:
             device = usb.core.find(idVendor=VID, idProduct=PID)
@@ -316,7 +332,7 @@ def main():
                     usb.util.dispose_resources(device)
                     time.sleep(0.5)
                     continue
-                serve_usb(usb, device, args.chromium)
+                serve_usb(usb, device, args.chromium, args.profile)
             except (usb.core.USBError, OSError) as error:
                 if getattr(error, "errno", None) == errno.EACCES:
                     LOG.error("USB access denied; check the 0483:a291 udev rule and reconnect the calculator")
