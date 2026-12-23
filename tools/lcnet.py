@@ -5,6 +5,7 @@
 import argparse
 import errno
 import logging
+import select
 from pathlib import Path
 import shutil
 import signal
@@ -15,6 +16,8 @@ import os
 import threading
 import time
 import zlib
+
+import lcpy
 
 MAGIC = b"LCNT"
 MAX_DATA = 4096
@@ -159,7 +162,7 @@ class Network:
             self.sockets[handle] = Connection(host, port, bool(data[0]), gateway)
             LOG.info("opened socket %d to %s:%d", handle, host, port)
             return OK, bytes([handle])
-        except (OSError, ImportError) as error:
+        except (OSError, ImportError, UnicodeError) as error:
             LOG.warning("cannot connect to %s:%d: %s", host, port, error)
             if gateway:
                 gateway.close()
@@ -310,34 +313,112 @@ def run_usb(chromium, profile=None, advertise=True, stop=None, on_status=None):
         stop.wait(0.5)
 
 
-def serve_emulator(host, port, chromium, profile, advertise=True):
-    from lcpy import UsbIpDevice, BULK_ENDPOINT
-    LOG.info("waiting for emulator USB/IP at %s:%d", host, port)
-    try:
-        while True:
-            network = Network(chromium, profile, advertise)
-            protocol = Protocol(network)
-            device = None
+class EmulatorDevice(lcpy.UsbIpDevice):
+    """The emulator's USB/IP server, with a read left waiting while other transfers run."""
+
+    def __init__(self, host, port):
+        self.replies = {}
+        self.reader = None
+        super().__init__(host, port)
+
+    def start(self, endpoint, direction_in, data=b"", length=0, setup=bytes(8)):
+        self.sequence += 1
+        length = length if direction_in else len(data)
+        self.replies[self.sequence] = (None, direction_in)
+        self.socket.sendall(struct.pack(">IIIII", lcpy.CMD_SUBMIT, self.sequence, self.devid, int(direction_in), endpoint)
+                            + struct.pack(">IiiiI", 0, length, 0, 0, 0) + setup + data)
+        return self.sequence
+
+    def wait(self, sequence, timeout=lcpy.TIMEOUT):
+        """The transfer's status and data, or None if it is still waiting after `timeout`."""
+        end = time.monotonic() + timeout
+        while self.replies[sequence][0] is None:
+            if not select.select([self.socket], [], [], max(0, end - time.monotonic()))[0]:
+                return None
+            command, done, _, _, _, status, actual = struct.unpack(">IIIIIii", self.receive(48)[:28])
+            if command != lcpy.RET_SUBMIT or done not in self.replies:
+                raise ConnectionError("unexpected USB/IP reply")
+            direction_in = self.replies[done][1]
+            self.replies[done] = ((status, self.receive(actual) if direction_in and actual > 0 else b""), direction_in)
+        return self.replies.pop(sequence)[0]
+
+    def submit(self, endpoint, direction_in, data=b"", length=0, setup=bytes(8)):
+        reply = self.wait(self.start(endpoint, direction_in, data, length, setup))
+        if reply is None or reply[0] != 0:
+            raise ConnectionError("USB transfer failed")
+        return reply[1]
+
+    def configure(self):
+        for attempt in range(5):  # Another reset can interrupt it.
             try:
-                device = UsbIpDevice(host, port)
-                LOG.info("emulator connected")
-                while True:
-                    packet = device.submit(BULK_ENDPOINT, True, length=PACKET)
-                    for reply in protocol.feed(packet):
-                        device.write(reply)
-            except (OSError, ConnectionError) as error:
-                LOG.debug("emulator reconnect: %s", error)
-                time.sleep(.5)
-            finally:
-                network.close()
-                if device is not None:
-                    device.socket.close()
-    except KeyboardInterrupt:
-        LOG.info("bridge stopped")
+                self.control_out(bytes([0x00, 0x05, 1, 0, 0, 0, 0, 0]))  # SET_ADDRESS 1
+                self.control_out(bytes([0x00, 0x09, 1, 0, 0, 0, 0, 0]))  # SET_CONFIGURATION 1
+                return
+            except ConnectionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+
+    def read(self):
+        """The next packet, empty if there is none yet, or None after the calculator reset its USB device."""
+        if self.reader is None:
+            self.reader = self.start(1, True, length=PACKET)
+        reply = self.wait(self.reader, 1)
+        if reply is None:
+            try:
+                configuration = self.submit(0, True, length=1, setup=bytes([0x80, 0x08, 0, 0, 0, 0, 1, 0]))
+            except ConnectionError:
+                return None
+            return b"" if configuration == b"\1" else None
+        self.reader = None
+        return reply[1] if reply[0] == 0 else None
+
+    def write(self, data):
+        reply = self.wait(self.start(1, False, data))
+        if reply is None:
+            raise ConnectionError("USB transfer timed out")
+        return reply[0] == 0
+
+
+def serve_emulator(device, chromium, profile=None, advertise=True):
+    while True:
+        network = Network(chromium, profile, advertise)
+        protocol = Protocol(network)
+        try:
+            while (packet := device.read()) is not None:
+                if packet and not all(device.write(reply) for reply in protocol.feed(packet)):
+                    break
+        finally:
+            network.close()
+        # Switching apps resets the calculator's USB device, which then waits for its host.
+        LOG.debug("calculator reset its USB device")
+        device.configure()
+
+
+def run_emulator(host, port, chromium, profile=None, advertise=True):
+    LOG.info("waiting for the emulator's USB/IP server on %s:%d", host, port)
+    problem = None
+    while True:
+        device = None
+        try:
+            device = EmulatorDevice(host, port)
+            LOG.info("emulator connected; open Browser on the calculator")
+            problem = None
+            serve_emulator(device, chromium, profile, advertise)
+        except OSError as error:
+            if device is not None:
+                LOG.info("emulator disconnected: %s", error)
+            elif str(error) != problem:
+                problem = str(error)
+                LOG.info("not connected yet: %s", error)
+        finally:
+            if device is not None:
+                device.socket.close()
+        time.sleep(0.5)
 
 
 def chromium_executable():
-    for name in ('chromium', 'google-chrome', 'chrome', 'chromium-browser'):
+    for name in ('chromium', 'google-chrome', 'google-chrome-stable', 'chrome', 'chromium-browser'):
         if executable := shutil.which(name):
             return executable
     if os.name == 'nt':
@@ -389,7 +470,10 @@ def main():
             gateway.close()
         return
     if args.emulator:
-        serve_emulator(args.host, args.port or 3240, args.chromium, args.profile, not args.no_discovery)
+        try:
+            run_emulator(args.host, args.port or 3240, args.chromium, args.profile, not args.no_discovery)
+        except KeyboardInterrupt:
+            LOG.info("bridge stopped")
         return
     try:
         import usb.core

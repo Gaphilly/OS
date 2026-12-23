@@ -343,7 +343,7 @@ impl Browser {
         let deadline = net::deadline(15);
         loop {
             net::wait(deadline)?;
-            if let Some(message) = self.socket.receive()? {
+            if let Some(message) = self.socket.receive(&mut self.frame)? {
                 if let Ok(text) = core::str::from_utf8(&message) {
                     if test(text) {
                         return Ok(String::from(text));
@@ -900,7 +900,7 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             if !browser.socket.busy() {
                 browser.stats.receive_start = now();
             }
-            let message = browser.socket.receive()?;
+            let message = browser.socket.receive(&mut browser.frame)?;
             let busy = message.is_some() || browser.socket.busy();
             let Some(mut message) = message else {
                 return Ok(busy);

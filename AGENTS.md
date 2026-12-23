@@ -1,4 +1,13 @@
-# AGENTS.md: debugging LibreCalc in the N0120 emulator
+# AGENTS.md: working on LibreCalc
+
+## Rules
+
+- Don't use comments for behavior that is obvious from the code.
+- Don't write documentation in a `docs` folder or in comments.
+  Instead, ask the user for permission and create a PR for
+  [LibreCalc-org/Docs](https://github.com/LibreCalc-org/Docs).
+
+## Debugging in the N0120 emulator
 
 LibreCalc runs on the NumWorks N0120. To see what the firmware actually does
 without a physical calculator, use the
@@ -117,6 +126,7 @@ The app answers while its script list or shell is shown. The protocol is describ
 `N120_USBIP_SPEED=1` runs in real time: at the default, unlimited speed, the calculator reaches
 its power-off timeout within seconds. While Home is shown, `tools/lcnwa.py` installs external
 apps the same way: `python3 tools/lcnwa.py install APP.nwa --emulator`.
+`python3 tools/lcnet.py --emulator` gives the Browser app networking and Chromium.
 
 **GUI** (only if a display is available and the user asks for it): `make run`.
 

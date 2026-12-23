@@ -7,6 +7,8 @@ NumWorks N0120 calculator.
 Tutorials, how-to guides and reference material are available at [librecalc.nl](https://librecalc.nl/).
 The docs are [open-source](https://github.com/LibreCalc-org/Docs) too, so contributions are welcome!
 
+AI agents should read [AGENTS.md](AGENTS.md) before working on this repository.
+
 ## Installation
 You need an exploit like [Slothax](https://slothax.librecalc.nl) or [Librehax](https://librehax.librecalc.nl/) to unlock the stock bootloader and overwrite it with LibreCalc.
 
@@ -48,16 +50,6 @@ The bootloader's DFU menu entry writes only external flash (`0x90000000`), so us
 `build/librecalc-firmware.dfu`. To write internal flash, hold 6 while resetting the calculator:
 the LED turns blue and the STM32 ROM DFU bootloader starts. Flash
 `build/librecalc-bootloader.dfu` from there.
-
-## Web browser
-
-LibreCalc's Browser displays Chromium-rendered web pages. Connect a laptop directly over USB
-or use an ESP32-S3 Wi-Fi adapter with a reachable Chromium server. The USB bridge can render
-pages locally with installed Chromium and has shown noticeably lower latency in practical use.
-A cross-platform desktop UI provides start/stop controls and connection diagnostics.
-
-See the [browser guide](docs/browser.md) for both installation methods, server setup, controls,
-image quality settings and troubleshooting.
 
 ## External apps (NWA)
 
