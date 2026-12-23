@@ -3,9 +3,6 @@
 ESP32-S3 firmware that gives a LibreCalc calculator Wi-Fi over USB. The ESP joins the network
 and does TCP, TLS and DNS; the calculator only sends requests over its USB bulk channel.
 
-For complete Browser app setup, including the Chromium server, controls and the alternative
-computer USB bridge, see the [browser guide](../../docs/browser.md).
-
 ## Wiring
 
 - The ESP's **COM** (UART) port goes to a charger or a computer. It powers the ESP and carries

@@ -128,6 +128,49 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(list(self.protocol.feed(oversized)), [lcnet.Protocol.reply(7)])
         self.assertEqual(self.client.request(1)[0], 0)
 
+    def test_malformed_host(self):
+        for host in (b"a..b", b"x" * 64 + b".invalid"):
+            self.assertEqual(self.client.request(0x11, b"\0\x50\0" + host), (4, b""))
+
+    def test_emulator_recovers_from_usb_reset(self):
+        request = b"LCNT" + struct.pack("<BBI", 1, 0, 0)
+        packets = [(0, request), (-32, b""), (0, request)]
+        controls, replies = [], []
+
+        def emulate(server):
+            with server.accept()[0] as peer, peer.makefile("rb") as stream:
+                stream.read(40)
+                peer.sendall(struct.pack(">HHI", 0x0111, 3, 0) + bytes(312))
+                while len(header := stream.read(48)) == 48:
+                    sequence, _, direction, endpoint, _, length = struct.unpack(">IIIIIi", header[4:28])
+                    data = stream.read(length) if not direction else b""
+                    status, payload = 0, b""
+                    if endpoint == 0:
+                        controls.append(header[41])
+                        payload = b"\1" if direction else b""
+                    elif not direction:
+                        replies.append(data)
+                    elif packets:
+                        status, payload = packets.pop(0)
+                    else:
+                        return
+                    peer.sendall(struct.pack(">IIIIIii", 3, sequence, 0, 0, 0, status, len(payload)) + bytes(20) + payload)
+
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen()
+            server.settimeout(5)
+            worker = threading.Thread(target=emulate, args=(server,))
+            worker.start()
+            device = lcnet.EmulatorDevice("127.0.0.1", server.getsockname()[1])
+            with self.assertRaises(OSError):
+                lcnet.serve_emulator(device, None)
+            device.socket.close()
+            worker.join(timeout=5)
+        self.assertEqual(controls, [9, 5, 9])
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(replies[0], replies[1])
+
     def test_tcp(self):
         with socket.socket() as server:
             server.bind(("127.0.0.1", 0))

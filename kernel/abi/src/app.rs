@@ -17,8 +17,15 @@ impl AppAllocator {
     }
 }
 
+const LARGE: usize = 32 * 1024;
+
 unsafe impl GlobalAlloc for AppAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // The heap keeps its pages, so large blocks get their own, which `dealloc` gives back.
+        if layout.size() >= LARGE {
+            return crate::alloc(layout.size() as u32)
+                .map_or(core::ptr::null_mut(), |address| address as *mut u8);
+        }
         let heap = unsafe { &mut *self.0.get() };
         if let Some(pointer) = heap.allocate(layout) {
             return pointer.as_ptr();
@@ -35,6 +42,10 @@ unsafe impl GlobalAlloc for AppAllocator {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        if layout.size() >= LARGE {
+            let _ = unsafe { crate::free(pointer as u32) };
+            return;
+        }
         unsafe { (*self.0.get()).deallocate(NonNull::new_unchecked(pointer), layout.align()) }
     }
 }

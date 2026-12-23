@@ -132,7 +132,7 @@ impl Browser {
         ) -> Result<String, &'static str> {
             let deadline = net::deadline(10);
             loop {
-                let Some(message) = socket.receive()? else {
+                let Some(message) = socket.receive(&mut Vec::new())? else {
                     net::wait(deadline)?;
                     continue;
                 };
@@ -496,7 +496,7 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     browser.mouse("mouseMoved", pointer.position, "")?;
                 }
             }
-            let message = browser.socket.receive()?;
+            let message = browser.socket.receive(&mut browser.frame)?;
             let busy = message.is_some() || browser.socket.busy();
             let Some(mut message) = message else {
                 return Ok(busy);

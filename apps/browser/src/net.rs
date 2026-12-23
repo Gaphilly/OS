@@ -242,7 +242,7 @@ impl Socket {
     pub fn busy(&self) -> bool {
         !self.received.is_empty() || self.incoming.is_some()
     }
-    pub fn receive(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn receive(&mut self, previous: &mut Vec<u8>) -> Result<Option<Vec<u8>>, &'static str> {
         let mut read = false;
         loop {
             if let Some((final_frame, remaining)) = self.incoming {
@@ -279,9 +279,13 @@ impl Socket {
                             if self.message.len() + length > MAX_MESSAGE {
                                 return Err("browser.frame_too_large");
                             }
-                            self.message
-                                .try_reserve_exact(length)
-                                .map_err(|_| "browser.frame_too_large")?;
+                            if self.message.try_reserve_exact(length).is_err() {
+                                // Two large frames may not fit in memory at once.
+                                *previous = Vec::new();
+                                self.message
+                                    .try_reserve_exact(length)
+                                    .map_err(|_| "browser.frame_too_large")?;
+                            }
                             self.received.drain(..header);
                             self.incoming = Some((first & 0x80 != 0, length));
                             continue;
@@ -339,8 +343,11 @@ mod tests {
         bytes.extend_from_slice(&65536u64.to_be_bytes());
         bytes.resize(bytes.len() + 65536, b'x');
         let mut socket = socket(bytes);
-        assert_eq!(socket.receive(), Ok(Some(b"abcdef".to_vec())));
-        assert_eq!(socket.receive(), Ok(Some(vec![b'x'; 65536])));
+        assert_eq!(
+            socket.receive(&mut Vec::new()),
+            Ok(Some(b"abcdef".to_vec()))
+        );
+        assert_eq!(socket.receive(&mut Vec::new()), Ok(Some(vec![b'x'; 65536])));
         assert!(!socket.busy());
     }
 
@@ -349,7 +356,10 @@ mod tests {
         let mut bytes = vec![0x81, 127];
         bytes.extend_from_slice(&((MAX_MESSAGE + 1) as u64).to_be_bytes());
         let mut socket = socket(bytes);
-        assert_eq!(socket.receive(), Err("browser.frame_too_large"));
+        assert_eq!(
+            socket.receive(&mut Vec::new()),
+            Err("browser.frame_too_large")
+        );
         assert!(socket.message.is_empty());
     }
 }

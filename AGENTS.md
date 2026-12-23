@@ -117,6 +117,7 @@ The app answers while its script list or shell is shown. The protocol is describ
 `N120_USBIP_SPEED=1` runs in real time: at the default, unlimited speed, the calculator reaches
 its power-off timeout within seconds. While Home is shown, `tools/lcnwa.py` installs external
 apps the same way: `python3 tools/lcnwa.py install APP.nwa --emulator`.
+`python3 tools/lcnet.py --emulator` gives the Browser app networking and Chromium.
 
 **GUI** (only if a display is available and the user asks for it): `make run`.
 
