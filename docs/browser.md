@@ -1,13 +1,13 @@
 # LibreCalc web browser
 
-LibreCalc's Browser runs on the NumWorks N0120. It displays web pages rendered by Chromium on another machine, so modern HTML, CSS and JavaScript work with the calculator's limited memory. Chromium sends compressed screenshots and receives mouse and keyboard input through the Chrome DevTools Protocol (CDP).
+LibreCalc's Browser runs on the NumWorks N0120. It displays web pages rendered by Chromium on another machine, so modern HTML, CSS and JavaScript work with the calculator's limited memory. Chromium receives mouse and keyboard input through the Chrome DevTools Protocol (CDP). The optional LibreCalc gateway adds supersampling, adaptive quality and acknowledged image deltas while keeping the calculator display at 320 × 216 pixels.
 
 ## Choose a setup
 
 | | Computer connected over USB | ESP32-S3 Wi-Fi adapter |
 |---|---|---|
 | Required hardware | A computer and USB data cable | An ESP32-S3 with native USB host support, two cables and a separate power source |
-| Browser rendering | Local installed Chromium, or a compatible remote Chromium server | Browserless/Chromium on a reachable server |
+| Browser rendering | Local installed Chromium, or a compatible remote Chromium server | LibreCalc gateway or Browserless/Chromium on a reachable server |
 | Internet access | The computer's connection | ESP32 Wi-Fi |
 | Best use | Browsing next to a computer | Browsing over Wi-Fi without a computer tether |
 
@@ -37,10 +37,10 @@ The following example is for Debian/Ubuntu. Use your distribution's equivalent p
 ```sh
 sudo apt install chromium libusb-1.0-0 python3 python3-venv
 python3 -m venv ~/.local/share/librecalc/lcnet-venv
-~/.local/share/librecalc/lcnet-venv/bin/pip install pyusb
+~/.local/share/librecalc/lcnet-venv/bin/pip install -r tools/requirements-browser.txt
 ```
 
-The bridge requires Python 3, PyUSB, a libusb backend and a Chromium or Google Chrome installation. Linux has been tested. Other platforms require the appropriate libusb driver for the calculator; Windows and macOS have not been tested in this setup.
+The bridge requires Python 3, PyUSB, Pillow, websockets, a libusb backend and a Chromium or Google Chrome installation. Linux has been tested. Other platforms require the appropriate libusb driver for the calculator; Windows and macOS have not been tested in this setup.
 
 ### 2. Allow USB access (Linux)
 
@@ -71,7 +71,7 @@ If Chromium is installed under a different name or location, supply `--chromium 
 4. Leave **User** and **Password** empty and save with OK or EXE.
 5. Select **Connect** if the browser does not connect automatically.
 
-The Wi-Fi menu may show `Laptop` as the network name. The loopback address is a reserved endpoint understood by the bridge; it automatically discovers the real Chromium DevTools socket. Chromium is launched with a temporary profile, so existing personal browser sessions and cookies are separate. The bridge never opens a public listening service.
+The Wi-Fi menu may show `Laptop` as the network name. The loopback address is a reserved endpoint understood by the bridge; it automatically discovers the real Chromium DevTools socket. Chromium uses a dedicated persistent LibreCalc profile by default, so site logins survive restarts and your personal browser sessions remain separate. Use **Private browsing** for an isolated temporary profile. The bridge never opens a public listening service. The `--profile` option chooses a different empty, dedicated profile directory.
 
 Stop the bridge with Ctrl+C when finished. Stop it before using other LibreCalc USB tools, since the bulk interface can only have one host-side client at a time.
 
@@ -98,6 +98,19 @@ The repository's default board configuration is for an ESP32-S3 DevKitC-1 with 1
 Connect the ESP32's **COM/UART** port to a power source. Connect its **native USB** port directly to the calculator using a data cable. The calculator uses its own battery by default; some boards can provide USB power when configured for OTG. See the [adapter wiring instructions](../tools/esp32-net/README.md#wiring).
 
 ### 2. Start or select a Chromium server
+
+For the enhanced stream over the ESP32, run the LibreCalc gateway on a machine with Chromium installed. Install the Python dependencies as in Option A. Choose the machine's LAN address and a private token (replace the example address with your own).
+
+```sh
+export LIBRECALC_GATEWAY_TOKEN=$(openssl rand -hex 16)
+printf '%s\n' "$LIBRECALC_GATEWAY_TOKEN"
+~/.local/share/librecalc/lcnet-venv/bin/python tools/lcnet.py --gateway --listen 192.168.1.100 --port 9223
+```
+
+On the calculator, use `ws://192.168.1.100:9223/librecalc?token=YOUR_TOKEN` as the Server host. Leave User and Password empty. The gateway requires a token for a non-loopback listening address. Use this plaintext example only on a trusted network, and use a TLS reverse proxy with `wss://` for access over an untrusted network. Each gateway uses one dedicated Chromium profile and accepts one active browser client at a time; use a separate port and profile for another user.
+
+#### Alternative: standard Browserless
+
 
 The ESP32 provides networking but does not render websites itself. It needs a reachable Browserless server that can create Chromium sessions. You can use an existing compatible service or self-host the [open-source Browserless image](https://docs.browserless.io/enterprise/open-source).
 
@@ -148,9 +161,9 @@ For an already-hosted Browserless service, use its provided CDP WebSocket endpoi
 | Toolbox | Open the Browser menu |
 | Home | Leave the app |
 
-Use the calculator's normal text input keys and Alpha modifier to type into web forms. In the Toolbox menu, **Address** accepts a full URL, a domain or a search query. **Forward** and **Reload** control navigation; **Wi-Fi**, **Server** and **Image quality** configure the connection and display. Links requesting a new tab are opened in the current tab.
+Use the calculator's normal text input keys and Alpha modifier to type into web forms. In the Toolbox menu, **Address** accepts a full URL, a domain or a search query. **Forward** and **Reload** control navigation; **Wi-Fi**, **Server** and **Image quality** configure the connection and display. Links requesting a new tab open a separate tab when fewer than four tabs are open. Use **Tabs** to switch between them, create a tab or close one. Only the active tab streams images.
 
-The display shows a 320 × 216 pixel viewport beneath the status bar. Zoom changes how many CSS pixels fit into that area (320, 480, 640, 960 or 1280 pixels wide); it does not change the LCD's physical resolution.
+The display shows a 320 × 216 pixel viewport beneath the status bar. Zoom changes how many CSS pixels fit into that area (320, 480, 640, 960 or 1280 pixels wide). Mobile pages are the default; **Mobile/Desktop** switches the layout and user agent, and **Supersampling** switches between 1× and 2× rendering. With 2× enabled, a 640 × 432 image is reduced to the physical display size by the gateway. Standard Chromium streaming uses its own scaling.
 
 ## Image quality
 
@@ -159,11 +172,24 @@ Open **Toolbox → Image quality** to choose a mode. The preference is saved and
 | Mode | Encoding | Recommended use |
 |---|---|---|
 | Fast | JPEG quality 60 | Reduced bandwidth and responsive browsing, especially over Wi-Fi |
-| Balanced (default) | JPEG quality 85 | General browsing |
+| Balanced | JPEG quality 85 | General browsing |
 | Sharp | JPEG quality 100 | Higher image detail, with JPEG's colour subsampling still applicable |
-| Lossless | PNG | Sharp text and graphics without JPEG compression artifacts |
+| Lossless | RGB565 tiles (gateway) or PNG (direct) | Sharp text and graphics without JPEG compression artifacts |
+| Auto (default) | Adaptive JPEG and lossless tiles | Fast motion followed by a lossless refresh when the page settles |
 
 Lossless mode preserves the rendered image within the LCD's RGB565 colour precision. PNG frames with detailed photographs can require considerably more memory than JPEG. If the calculator reports that an image is too large, choose a lower quality in the menu and reconnect. This limit avoids allocating beyond the calculator's available heap.
+
+With the enhanced gateway, Auto uses JPEG 60 for substantial motion, sends only changed lossless tiles when changes are small, and refreshes to lossless RGB565 after 250 ms of inactivity. Lossless mode always uses acknowledged tiles. Standard Browserless supports the original JPEG/PNG modes and a basic Auto mode that settles to Sharp JPEG, avoiding excessively large PNGs. Direct Browserless sessions do not use the gateway's persistent profile or delta protocol.
+
+## Bookmarks, history and privacy
+
+Use **Bookmarks → Bookmark page** to save the current page, then select a saved bookmark to open, rename or delete it. **History** holds up to 128 recent visits, and **Bookmarks** holds up to 64 entries. Both are stored on the calculator; URLs exceeding 400 UTF-8 bytes are skipped rather than truncated. Private sessions do not add history entries; explicit bookmarks are still saved. Normal sessions reopen the last saved history URL.
+
+Use **Private browsing** to start a fresh temporary Chromium profile. **Clear browsing data** asks for confirmation, clears calculator history, and resets the gateway's dedicated profile. Direct Browserless attempts to clear the current session's browser cookies and cache; its session persistence is controlled by the server.
+
+## Performance overlay
+
+Open **Performance** to inspect FPS, received and peak frame size, transfer rate, transfer and decode duration, the most recent input-to-next-frame estimate, changed area, encoding and USB retransmissions. Select **Overlay** to show compact statistics in the status bar. Input-to-frame is measured locally and is not a synchronized measurement of the server's processing time.
 
 ## Troubleshooting
 
@@ -187,6 +213,47 @@ The host-side test suite uses loopback TCP and TLS connections, verifies request
 ```sh
 python3 -m unittest discover -s tools -p test_lcnet.py -v
 make test
+python3 tools/test_browser_emulator.py --interactive
 ```
 
-The calculator's browser tests cover PNG filters and WebSocket message fragmentation and size limits. The laptop setup has been tested on a real N0120 running LibreCalc under Linux. The original ESP32 implementation remains available. The ESP32 hardware setup in this guide follows the adapter source and Browserless documentation.
+The calculator's browser tests cover PNG filters, WebSocket message fragmentation, bounded tile decoding, pointer compositing and history encoding. The emulator smoke test seeds an isolated flash fixture, serves a local test page and checks the actual LCD output over USB/IP. Its interactive mode exercises mouse input, typing, a new tab, scrolling and switching back. The original laptop USB bridge was tested on a real N0120 under Linux. The enhanced gateway and standard CDP fallback are tested with real Chromium and the N0120 emulator. The ESP32 adapter firmware remains available; the enhanced protocol travels over its existing LCNT TCP/TLS socket operations. Physical ESP32 verification of the new features remains pending.
+
+
+### Headless USB/IP testing
+
+Build the [N120 emulator](https://github.com/Dotmazy/N120-Emulator) alongside this checkout, then run `make all`. The automated test starts the emulator with a timeout, creates an isolated flash fixture and browser profile, and configures a local test page without touching real calculator storage:
+
+```sh
+python3 tools/test_browser_emulator.py --interactive --output /tmp/lc-browser-test
+python3 tools/test_browser_emulator.py --direct --interactive --output /tmp/lc-browser-direct-test
+python3 tools/test_browser_emulator.py --menus --output /tmp/lc-browser-menu-test
+```
+
+Run these serially. The menu test captures the bookmarks and history screens and the live overlay for visual inspection. To use the bridge with an already running emulator USB/IP server, use `python3 tools/lcnet.py --emulator --host 127.0.0.1 --port 3240`. The real calculator remains separate.
+
+### Enhanced frame protocol (version 1)
+
+The USB LCNT transport and WebSocket framing are unchanged. The gateway intercepts a small set of CDP-style methods under `LibreCalc`, and passes ordinary CDP methods through to Chromium. A capability request (`LibreCalc.getCapabilities`) enables the feature only when the server reports version 1; ordinary Chromium rejects the method and the firmware uses standard screencasts.
+
+`LibreCalc.openSession` selects the persistent or private profile. `LibreCalc.configureStream` selects the active CDP session, quality, supersampling and frame epoch. `LibreCalc.pauseStream` stops the stream while opening a calculator menu. `LibreCalc.requestKeyframe` recovers when the current image is invalid, and `LibreCalc.ackFrame` acknowledges a decoded frame using its epoch and sequence.
+
+The gateway sends one binary WebSocket message per enhanced frame, with all integers little-endian:
+
+| Field | Type |
+|---|---|
+| Magic | 4 bytes, `LCF1` |
+| Epoch, sequence, baseline sequence | 3 × u32 (baseline 0 means a full keyframe) |
+| Patch count | u16 |
+| Per-patch x, y, width, height | 4 × u16 in display pixels, relative to the page area |
+| Codec | u8 (0 raw RGB565, 1 zlib RGB565, 2 full JPEG) |
+| Payload size | u32, followed by the payload |
+
+Lossless keyframes cover all ninety 32 × 24 tiles. Delta frames carry at most one changed bounding rectangle per tile. The calculator validates the layout, clips the cursor into the decoded regions and paints them directly to the LCD. The gateway waits for acknowledgement before sending another frame and keeps only the latest source image during a slow transfer. If the baseline or epoch is invalid, the calculator requests a new keyframe. Messages are limited to 192 KiB; a full raw RGB565 keyframe is approximately 136 KiB including the tile headers. The tile decoder uses two 1,536-byte working buffers plus the inflater state, without allocating a complete LCD framebuffer.
+
+### Reproduce the performance benchmarks
+
+```sh
+python3 tools/benchmark_browser.py --live
+```
+
+The deterministic localized-motion fixture (60 measured frames) averaged 6,731 bytes per full PNG image and 201 bytes per enhanced lossless delta, a 97% reduction. The local real-Chromium/LCNT loopback benchmark measured median payloads of 52,116 bytes for standard base64 PNG and 143 bytes for enhanced frames. Median input-to-frame times were 15.9 ms and 15.8 ms respectively; p95 was 26.3 ms and 37.7 ms in that run. These are local host-side measurements, excluding actual USB transport and calculator LCD decoding. Real device latency, sustained frame rate, and total peak device heap usage still need hardware measurement.
