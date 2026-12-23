@@ -7,6 +7,8 @@ NumWorks N0120 calculator.
 Tutorials, how-to guides and reference material are available at [librecalc.nl](https://librecalc.nl/).
 The docs are [open-source](https://github.com/LibreCalc-org/Docs) too, so contributions are welcome!
 
+AI agents should read [AGENTS.md](AGENTS.md) before working on this repository.
+
 ## Installation
 You need an exploit like [Slothax](https://slothax.librecalc.nl) or [Librehax](https://librehax.librecalc.nl/) to unlock the stock bootloader and overwrite it with LibreCalc.
 

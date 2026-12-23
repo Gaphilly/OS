@@ -1,4 +1,13 @@
-# AGENTS.md: debugging LibreCalc in the N0120 emulator
+# AGENTS.md: working on LibreCalc
+
+## Rules
+
+- Don't use comments for behavior that is obvious from the code.
+- Don't write documentation in a `docs` folder or in comments.
+  Instead, ask the user for permission and create a PR for
+  [LibreCalc-org/Docs](https://github.com/LibreCalc-org/Docs).
+
+## Debugging in the N0120 emulator
 
 LibreCalc runs on the NumWorks N0120. To see what the firmware actually does
 without a physical calculator, use the
