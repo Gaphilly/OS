@@ -12,6 +12,8 @@ const SEND: u8 = 0x12;
 const RECEIVE: u8 = 0x13;
 const CLOSE: u8 = 0x14;
 const MAX_DATA: usize = 4096;
+// A large photograph in PNG can exceed the calculator’s available contiguous heap.
+const MAX_MESSAGE: usize = 192 * 1024;
 
 pub fn wait((start, end): (u64, u64)) -> Result<(), &'static str> {
     let now = librecalc_abi::uptime().unwrap_or(0);
@@ -142,6 +144,7 @@ pub struct Socket {
     handle: u8,
     received: Vec<u8>,
     message: Vec<u8>,
+    incoming: Option<(bool, usize)>,
 }
 
 impl Socket {
@@ -169,6 +172,7 @@ impl Socket {
             handle,
             received: Vec::new(),
             message: Vec::new(),
+            incoming: None,
         };
         let slash = if path.starts_with('/') { "" } else { "/" };
         let head = format!(
@@ -236,45 +240,77 @@ impl Socket {
         self.frame(0x81, text.as_bytes())
     }
     pub fn busy(&self) -> bool {
-        !self.received.is_empty()
+        !self.received.is_empty() || self.incoming.is_some()
     }
-    pub fn receive(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+    pub fn receive(&mut self, previous: &mut Vec<u8>) -> Result<Option<Vec<u8>>, &'static str> {
         let mut read = false;
         loop {
-            let received = &self.received;
-            let short = usize::from(*received.get(1).unwrap_or(&0) & 127);
-            let (start, length) = match short {
-                126 if received.len() >= 4 => (
-                    4,
-                    usize::from(u16::from_be_bytes([received[2], received[3]])),
-                ),
-                127 if received.len() >= 10 => (
-                    10,
-                    u64::from_be_bytes(received[2..10].try_into().unwrap()) as usize,
-                ),
-                126 | 127 => (usize::MAX, 0),
-                _ => (2, short),
-            };
-            if received.len() < start.saturating_add(length) {
-                if read || !self.fill()? {
-                    return Ok(None);
-                }
-                read = true;
-                continue;
-            }
-            let first = received[0];
-            let payload: Vec<u8> = self.received.drain(..start + length).skip(start).collect();
-            match first & 15 {
-                0..=2 => {
-                    self.message.extend(payload);
-                    if first & 0x80 != 0 {
+            if let Some((final_frame, remaining)) = self.incoming {
+                let count = remaining.min(self.received.len());
+                self.message.extend_from_slice(&self.received[..count]);
+                self.received.drain(..count);
+                self.incoming = (count < remaining).then_some((final_frame, remaining - count));
+                if count == remaining {
+                    if final_frame {
                         return Ok(Some(core::mem::take(&mut self.message)));
                     }
+                    continue;
                 }
-                8 => return Err("browser.closed"),
-                9 => self.frame(0x8A, &payload)?,
-                _ => {}
+            } else if self.received.len() >= 2 {
+                let first = self.received[0];
+                let short = self.received[1] & 127;
+                let header = match short {
+                    126 => 4,
+                    127 => 10,
+                    _ => 2,
+                };
+                if self.received.len() >= header {
+                    let length = match header {
+                        4 => u64::from(u16::from_be_bytes(self.received[2..4].try_into().unwrap())),
+                        10 => u64::from_be_bytes(self.received[2..10].try_into().unwrap()),
+                        _ => u64::from(short),
+                    };
+                    if length > MAX_MESSAGE as u64 {
+                        return Err("browser.frame_too_large");
+                    }
+                    let length = length as usize;
+                    match first & 15 {
+                        0..=2 => {
+                            if self.message.len() + length > MAX_MESSAGE {
+                                return Err("browser.frame_too_large");
+                            }
+                            if self.message.try_reserve_exact(length).is_err() {
+                                // Two large frames may not fit in memory at once.
+                                *previous = Vec::new();
+                                self.message
+                                    .try_reserve_exact(length)
+                                    .map_err(|_| "browser.frame_too_large")?;
+                            }
+                            self.received.drain(..header);
+                            self.incoming = Some((first & 0x80 != 0, length));
+                            continue;
+                        }
+                        8 => return Err("browser.closed"),
+                        _ if length > 125 => return Err("browser.not_chromium"),
+                        opcode if self.received.len() >= header + length => {
+                            let payload: Vec<u8> = self
+                                .received
+                                .drain(..header + length)
+                                .skip(header)
+                                .collect();
+                            if opcode == 9 {
+                                self.frame(0x8A, &payload)?;
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
             }
+            if read || !self.fill()? {
+                return Ok(None);
+            }
+            read = true;
         }
     }
 }
@@ -282,5 +318,48 @@ impl Socket {
 impl Drop for Socket {
     fn drop(&mut self) {
         let _ = request(CLOSE, self.handle, &[]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::ManuallyDrop;
+
+    fn socket(bytes: Vec<u8>) -> ManuallyDrop<Socket> {
+        // No USB handle is open in this test, so skip the socket's CLOSE syscall.
+        ManuallyDrop::new(Socket {
+            handle: 0,
+            received: bytes,
+            message: Vec::new(),
+            incoming: None,
+        })
+    }
+
+    #[test]
+    fn receives_fragmented_and_extended_frames() {
+        let mut bytes = vec![0x01, 3, b'a', b'b', b'c', 0x80, 3, b'd', b'e', b'f'];
+        bytes.extend_from_slice(&[0x81, 127]);
+        bytes.extend_from_slice(&65536u64.to_be_bytes());
+        bytes.resize(bytes.len() + 65536, b'x');
+        let mut socket = socket(bytes);
+        assert_eq!(
+            socket.receive(&mut Vec::new()),
+            Ok(Some(b"abcdef".to_vec()))
+        );
+        assert_eq!(socket.receive(&mut Vec::new()), Ok(Some(vec![b'x'; 65536])));
+        assert!(!socket.busy());
+    }
+
+    #[test]
+    fn rejects_oversized_frame_before_allocating() {
+        let mut bytes = vec![0x81, 127];
+        bytes.extend_from_slice(&((MAX_MESSAGE + 1) as u64).to_be_bytes());
+        let mut socket = socket(bytes);
+        assert_eq!(
+            socket.receive(&mut Vec::new()),
+            Err("browser.frame_too_large")
+        );
+        assert!(socket.message.is_empty());
     }
 }

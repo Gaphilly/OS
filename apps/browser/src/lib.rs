@@ -7,6 +7,8 @@ extern crate alloc;
 
 mod jpeg;
 mod net;
+mod png;
+mod pointer;
 
 use alloc::{format, string::String, vec::Vec};
 use graphite_ui::{Align, Font, Icon};
@@ -21,6 +23,7 @@ librecalc_abi::app!("apps.browser", main, graphite_ui::app_icon(Icon::Globe, 0))
 const HOST: &[u8] = b"browser/host";
 const USER: &[u8] = b"browser/user";
 const PASSWORD: &[u8] = b"browser/password";
+const QUALITY: &[u8] = b"browser/quality";
 const START: &str = "https://www.google.com/";
 /// Below the status bar, from the first row of the kit's 6-row strips that the bar doesn't touch.
 const PAGE: Rect = Rect {
@@ -35,20 +38,73 @@ const WIDTHS: [i16; 5] = [320, 480, 640, 960, 1280];
 /// Links that would open a new tab open in this one.
 const SAME_TAB: &str = "addEventListener('click',e=>{let a=e.target.closest&&e.target.\
                         closest('a[target]');if(a)a.target='_self'},true);open=u=>{location.href=u}";
-const POINTER: [&[u8; 8]; 12] = [
-    b"#       ",
-    b"##      ",
-    b"#o#     ",
-    b"#oo#    ",
-    b"#ooo#   ",
-    b"#oooo#  ",
-    b"#ooooo# ",
-    b"#oooooo#",
-    b"#oo#####",
-    b"#o#     ",
-    b"##      ",
-    b"#       ",
-];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quality {
+    Fast,
+    Balanced,
+    Sharp,
+    Lossless,
+}
+
+impl Quality {
+    const ALL: [Self; 4] = [Self::Fast, Self::Balanced, Self::Sharp, Self::Lossless];
+
+    fn stored() -> Self {
+        librecalc_abi::store_get(QUALITY)
+            .ok()
+            .and_then(|bytes| Self::ALL.get(usize::from(*bytes.first()?)))
+            .copied()
+            .unwrap_or(Self::Balanced)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "browser.quality_fast",
+            Self::Balanced => "browser.quality_balanced",
+            Self::Sharp => "browser.quality_sharp",
+            Self::Lossless => "browser.quality_lossless",
+        }
+    }
+
+    fn params(self) -> String {
+        match self {
+            Self::Lossless => String::from(r#"{"format":"png"}"#),
+            _ => format!(
+                r#"{{"format":"jpeg","quality":{}}}"#,
+                match self {
+                    Self::Fast => 60,
+                    Self::Balanced => 85,
+                    _ => 100,
+                }
+            ),
+        }
+    }
+
+    fn stream(self) -> String {
+        let mut params = self.params();
+        params.pop();
+        params += &format!(
+            r#","maxWidth":{},"maxHeight":{}}}"#,
+            PAGE.width, PAGE.height
+        );
+        params
+    }
+}
+
+fn draw_frame(data: &[u8], pointer: &mut pointer::Pointer) -> Option<()> {
+    // Composite the pointer into each decoded strip before its LCD write, so the
+    // cursor never disappears during a full-page repaint.
+    let paint = |rect, pixels: &mut [u16]| {
+        pointer.composite(rect, pixels);
+        let _ = librecalc_abi::display_push_rect(rect, pixels);
+    };
+    if data.starts_with(b"\x89PNG") {
+        png::draw(data, PAGE, paint)
+    } else {
+        jpeg::draw(data, PAGE, paint)
+    }
+}
 
 struct Browser {
     socket: net::Socket,
@@ -58,6 +114,8 @@ struct Browser {
     title: String,
     url: String,
     loading: bool,
+    quality: Quality,
+    capture: Option<u32>,
     /// The last frame, to draw the page again after a menu.
     frame: Vec<u8>,
     /// The width the page is laid out at, one of `WIDTHS`.
@@ -74,7 +132,7 @@ impl Browser {
         ) -> Result<String, &'static str> {
             let deadline = net::deadline(10);
             loop {
-                let Some(message) = socket.receive()? else {
+                let Some(message) = socket.receive(&mut Vec::new())? else {
                     net::wait(deadline)?;
                     continue;
                 };
@@ -125,6 +183,8 @@ impl Browser {
             title: String::new(),
             url: String::from(url),
             loading: true,
+            quality: Quality::stored(),
+            capture: None,
             frame: Vec::new(),
             width: WIDTHS[2],
         };
@@ -136,11 +196,7 @@ impl Browser {
         browser.call("Page.enable", "{}")?;
         let script = format!(r#"{{"source":{}}}"#, quote(SAME_TAB));
         browser.call("Page.addScriptToEvaluateOnNewDocument", &script)?;
-        let stream = format!(
-            r#"{{"format":"jpeg","quality":60,"maxWidth":320,"maxHeight":{}}}"#,
-            PAGE.height
-        );
-        browser.call("Page.startScreencast", &stream)?;
+        browser.call("Page.startScreencast", &browser.quality.stream())?;
         browser.go(url)?;
         Ok(browser)
     }
@@ -152,6 +208,19 @@ impl Browser {
             r#"{{"id":{id},"sessionId":"{session}","method":"{method}","params":{params}}}"#
         );
         self.socket.send(&message)
+    }
+
+    fn set_quality(&mut self, quality: Quality) -> Result<(), &'static str> {
+        if self.quality == quality {
+            return Ok(());
+        }
+        self.call("Page.stopScreencast", "{}")?;
+        self.call("Page.startScreencast", &quality.stream())?;
+        // A static page may not produce a new screencast frame until its next repaint.
+        self.call("Page.captureScreenshot", &quality.params())?;
+        self.capture = Some(self.id);
+        self.quality = quality;
+        Ok(())
     }
 
     fn go(&mut self, url: &str) -> Result<(), &'static str> {
@@ -331,39 +400,8 @@ fn busy<T>(message: &str, work: impl FnOnce() -> T) -> T {
     done.unwrap()
 }
 
-fn pointer_rect((x, y): (i16, i16)) -> Rect {
-    Rect {
-        x,
-        y,
-        width: 8.min(320 - x),
-        height: 12.min(240 - y),
-    }
-}
-
-fn show(at: (i16, i16), under: &mut [u16; 96]) {
-    let rect = pointer_rect(at);
-    let count = (rect.width * rect.height) as usize;
-    let _ = librecalc_abi::display_pull_rect(rect, &mut under[..count]);
-    let mut sprite = *under;
-    for (index, pixel) in sprite[..count].iter_mut().enumerate() {
-        let (row, column) = (index / rect.width as usize, index % rect.width as usize);
-        match POINTER[row][column] {
-            b'#' => *pixel = 0,
-            b'o' => *pixel = 0xFFFF,
-            _ => {}
-        }
-    }
-    let _ = librecalc_abi::display_push_rect(rect, &sprite[..count]);
-}
-
-fn hide(at: (i16, i16), under: &[u16; 96]) {
-    let rect = pointer_rect(at);
-    let _ = librecalc_abi::display_push_rect(rect, &under[..(rect.width * rect.height) as usize]);
-}
-
 fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
-    let mut pointer = (160, PAGE.y + 100);
-    let mut under = [0; 96];
+    let mut pointer = pointer::Pointer::new((160, PAGE.y + 100));
     let (mut wheel, mut frames, mut result) = (false, 0, None);
     graphite_ui::run(|ui| {
         let loading = if browser.loading { "..." } else { "" };
@@ -381,10 +419,9 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             return;
         }
         if frames == 2 {
-            if jpeg::draw(&browser.frame, PAGE).is_none() {
-                let _ = librecalc_abi::display_fill_rect(PAGE, 0xFFFF);
-            }
-            show(pointer, &mut under);
+            let _ = librecalc_abi::display_fill_rect(PAGE, 0xFFFF);
+            pointer.show();
+            let _ = draw_frame(&browser.frame, &mut pointer);
         }
         let mut text = String::new();
         while let Some(typed) = ui.typed(InputMode::Text) {
@@ -419,7 +456,7 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             }
             if ok {
                 for kind in ["mousePressed", "mouseReleased"] {
-                    browser.mouse(kind, pointer, r#","button":"left","clickCount":1"#)?;
+                    browser.mouse(kind, pointer.position, r#","button":"left","clickCount":1"#)?;
                 }
             }
             if exe {
@@ -442,9 +479,9 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             let directions = [(-1, 0), (1, 0), (0, -1), (0, 1)];
             for (_, (x, y)) in arrows.into_iter().zip(directions).filter(|arrow| arrow.0) {
                 let (scroll, to) = match wheel {
-                    true => ((x * 120, y * 120), pointer),
+                    true => ((x * 120, y * 120), pointer.position),
                     false => {
-                        let to = (pointer.0 + x * step, pointer.1 + y * step);
+                        let to = (pointer.position.0 + x * step, pointer.position.1 + y * step);
                         let inside = (to.0.clamp(0, 319), to.1.clamp(PAGE.y, 239));
                         ((4 * (to.0 - inside.0), 4 * (to.1 - inside.1)), inside)
                     }
@@ -454,36 +491,47 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     let delta = format!(r#","deltaX":{x},"deltaY":{y}"#);
                     browser.mouse("mouseWheel", to, &delta)?;
                 }
-                if to != pointer {
-                    hide(pointer, &under);
-                    pointer = to;
-                    show(pointer, &mut under);
-                    browser.mouse("mouseMoved", pointer, "")?;
+                if to != pointer.position {
+                    pointer.move_to(to);
+                    browser.mouse("mouseMoved", pointer.position, "")?;
                 }
             }
-            let message = browser.socket.receive()?;
+            let message = browser.socket.receive(&mut browser.frame)?;
             let busy = message.is_some() || browser.socket.busy();
             let Some(mut message) = message else {
                 return Ok(busy);
             };
             let text = core::str::from_utf8(&message).unwrap_or("");
             let target = Some(browser.target.as_str());
+            if browser.capture.is_some()
+                && json(text, &["id"]).and_then(|id| id.parse::<u32>().ok()) == browser.capture
+            {
+                browser.capture = None;
+                if let Some(data) = json(text, &["result", "data"]) {
+                    let start = data.as_ptr() as usize - text.as_ptr() as usize;
+                    let end = start + data.len();
+                    let length = net::unbase64(&mut message[start..end]);
+                    message.copy_within(start..start + length, 0);
+                    message.truncate(length);
+                    browser.frame = message;
+                    draw_frame(&browser.frame, &mut pointer).ok_or("browser.frame_too_large")?;
+                }
+                return Ok(busy);
+            }
             match json(text, &["method"]) {
                 Some("Page.screencastFrame") => {
                     let ack = format!(
                         r#"{{"sessionId":{}}}"#,
                         json(text, &["params", "sessionId"]).unwrap_or("0")
                     );
-                    let data = json(text, &["params", "data"]).unwrap_or("");
+                    let data = json(text, &["params", "data"]).ok_or("browser.not_chromium")?;
                     let start = data.as_ptr() as usize - text.as_ptr() as usize;
                     let end = start + data.len();
                     let length = net::unbase64(&mut message[start..end]);
-                    browser.frame.clear();
-                    browser
-                        .frame
-                        .extend_from_slice(&message[start..start + length]);
-                    jpeg::draw(&browser.frame, PAGE);
-                    show(pointer, &mut under);
+                    message.copy_within(start..start + length, 0);
+                    message.truncate(length);
+                    browser.frame = message;
+                    draw_frame(&browser.frame, &mut pointer).ok_or("browser.frame_too_large")?;
                     browser.call("Page.screencastFrameAck", &ack)?;
                 }
                 Some("Target.targetInfoChanged")
@@ -626,6 +674,7 @@ enum Action {
     Address,
     Forward,
     Reload,
+    Quality,
     Wifi,
     Server,
 }
@@ -661,6 +710,7 @@ fn main() -> u32 {
             browser = None;
         }
         let host = stored(HOST);
+        let quality = Quality::stored();
         let mut action = Action::Close;
         back = true;
         graphite_ui::run(|ui| {
@@ -686,10 +736,12 @@ fn main() -> u32 {
                         ],
                         None => &[(Icon::Globe, "browser.connect", Action::Connect)],
                     };
+                    let image = (Icon::Settings, "browser.quality", Action::Quality);
                     let wifi = (Icon::Wifi, "browser.wifi", Action::Wifi);
                     let server = (Icon::Server, "browser.server", Action::Server);
-                    for &(icon, label, choice) in rows.iter().chain([&wifi, &server]) {
+                    for &(icon, label, choice) in rows.iter().chain([&image, &wifi, &server]) {
                         let value = match choice {
+                            Action::Quality => s.t(quality.label()),
                             Action::Wifi => network.as_str(),
                             Action::Server => host.as_str(),
                             _ => "",
@@ -717,6 +769,33 @@ fn main() -> u32 {
                 open.call("Runtime.evaluate", r#"{"expression":"history.forward()"}"#)
             }
             (Action::Reload, Some(open)) => open.call("Page.reload", "{}"),
+            (Action::Quality, open) => {
+                let mut selected = None;
+                graphite_ui::run(|ui| {
+                    if ui.take(Key::Back) {
+                        ui.exit(0);
+                    }
+                    ui.status_bar(s.t("browser.quality"));
+                    ui.column().grow(1).padding(10, 6).gap(6).show(|ui| {
+                        for (index, mode) in Quality::ALL.into_iter().enumerate() {
+                            let detail = if mode == quality { "▶" } else { "" };
+                            if ui
+                                .list_row(Icon::CircleDashed, s.t(mode.label()), detail)
+                                .clicked
+                            {
+                                selected = Some((index, mode));
+                                ui.exit(0);
+                            }
+                        }
+                    });
+                });
+                if let Some((index, mode)) = selected {
+                    let _ = librecalc_abi::store_set(QUALITY, &[index as u8]);
+                    open.map_or(Ok(()), |browser| browser.set_quality(mode))
+                } else {
+                    Ok(())
+                }
+            }
             (Action::Wifi, _) if wifi() => Err(""),
             (Action::Server, _) => {
                 let mut server = [

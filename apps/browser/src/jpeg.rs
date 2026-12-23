@@ -2,7 +2,7 @@
 // Baseline JPEG, the kind Chromium's screencast sends, drawn straight to the screen one row of
 // blocks at a time: the picture never has to fit in memory.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use n0120_hardware::Rect;
 
 /// Where each coefficient, in the order a block stores them, goes in the 8 × 8 block.
@@ -103,7 +103,7 @@ fn cos16(k: usize) -> f32 {
 
 /// Draws the picture with its top left corner at `area`'s, cut to `area`. None if it isn't a
 /// baseline JPEG.
-pub fn draw(data: &[u8], area: Rect) -> Option<()> {
+pub fn draw(data: &[u8], area: Rect, mut paint: impl FnMut(Rect, &mut [u16])) -> Option<()> {
     let mut tables = [[None::<Huffman>; 4]; 2];
     let mut quant = [[0u16; 64]; 4];
     let mut components = [Component::default(); 3];
@@ -127,7 +127,13 @@ pub fn draw(data: &[u8], area: Rect) -> Option<()> {
                 height = usize::from(u16::from_be_bytes([segment[1], segment[2]]));
                 width = usize::from(u16::from_be_bytes([segment[3], segment[4]]));
                 count = usize::from(segment[5]);
-                if segment[0] != 8 || !(count == 1 || count == 3) {
+                if segment[0] != 8
+                    || !(count == 1 || count == 3)
+                    || width == 0
+                    || width > area.width as usize
+                    || height == 0
+                    || height > area.height as usize
+                {
                     return None;
                 }
                 for (index, component) in components[..count].iter_mut().enumerate() {
@@ -154,7 +160,9 @@ pub fn draw(data: &[u8], area: Rect) -> Option<()> {
                     .max()?;
                 let (columns, rows) = (width.div_ceil(8 * h), height.div_ceil(8 * v));
                 for (plane, component) in planes.iter_mut().zip(&components[..count]) {
-                    *plane = vec![0; columns * component.h * 8 * rows * component.v * 8];
+                    let size = columns * component.h * 8 * rows * component.v * 8;
+                    plane.try_reserve_exact(size).ok()?;
+                    plane.resize(size, 0);
                 }
             }
             0xC4 => {
@@ -246,7 +254,9 @@ pub fn draw(data: &[u8], area: Rect) -> Option<()> {
         width.min(area.width.max(0) as usize),
         height.min(area.height.max(0) as usize),
     );
-    let mut pixels = vec![0u16; shown_width * 16];
+    let mut pixels = Vec::new();
+    pixels.try_reserve_exact(shown_width * 16).ok()?;
+    pixels.resize(shown_width * 16, 0u16);
     for top in (0..shown_height).step_by(16) {
         let rows = 16.min(shown_height - top);
         for (index, pixel) in pixels[..shown_width * rows].iter_mut().enumerate() {
@@ -273,7 +283,7 @@ pub fn draw(data: &[u8], area: Rect) -> Option<()> {
             width: shown_width as i16,
             height: rows as i16,
         };
-        let _ = librecalc_abi::display_push_rect(rect, &pixels[..shown_width * rows]);
+        paint(rect, &mut pixels[..shown_width * rows]);
     }
     Some(())
 }

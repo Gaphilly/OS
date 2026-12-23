@@ -718,6 +718,7 @@ dependencies = [
  "graphite-ui",
  "librecalc-abi",
  "librecalc-i18n",
+ "miniz_oxide 0.8.9",
  "n0120-hardware",
 ]
 
