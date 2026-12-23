@@ -154,6 +154,17 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(list(self.protocol.feed(oversized)), [lcnet.Protocol.reply(7)])
         self.assertEqual(self.client.request(1)[0], 0)
 
+    @unittest.skipUnless(shutil.which("chromium"), "Chromium not installed")
+    def test_browser_discovery(self):
+        self.assertEqual(self.client.request(lcnet.DISCOVER_BROWSER), (0, b"ws://127.0.0.1:9222/"))
+        self.assertEqual(self.client.request(lcnet.DISCOVER_BROWSER, b"bad"), (lcnet.BAD_REQUEST, b""))
+        self.assertEqual(self.client.request(lcnet.DISCOVER_BROWSER, handle=1), (lcnet.BAD_REQUEST, b""))
+        self.network.advertise = False
+        self.assertEqual(self.client.request(lcnet.DISCOVER_BROWSER), (lcnet.NOT_FOUND, b""))
+        self.network.advertise = True
+        self.network.chromium = None
+        self.assertEqual(self.client.request(lcnet.DISCOVER_BROWSER), (lcnet.NOT_FOUND, b""))
+
     def test_tcp(self):
         with socket.socket() as server:
             server.bind(("127.0.0.1", 0))

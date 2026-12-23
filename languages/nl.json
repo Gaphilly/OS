@@ -700,6 +700,10 @@
     "no_memory": "Niet genoeg geheugen om Python te starten"
   },
   "browser": {
+    "manual_only": "Alleen handmatig",
+    "automatic_server": "Automatisch",
+    "manual_server": "Handmatige server",
+    "detected_server": "Laptop (auto)",
     "bookmark_failed": "Bladwijzer niet opgeslagen",
     "peak_frame": "Piekbeeld",
     "previous_page": "Vorige pagina",

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Headless Browser smoke test using real firmware, USB/IP and local Chromium.
 
-Seeds only an isolated external-flash fixture with a server address and start URL.
+Seeds only an isolated external-flash fixture with a start URL and optional manual server.
 No physical USB device, Internet connection or existing browser profile is used.
 """
 import argparse
@@ -23,15 +23,17 @@ ROOT = Path(__file__).resolve().parents[1]
 STORAGE_OFFSET = 0x3c0000
 
 
-def fixture(path, url, host="ws://127.0.0.1:9222/"):
+def fixture(path, url, host=None):
     image = bytearray(b'\xff' * (8 * 1024 * 1024))
     log = bytearray(b'LCST' + struct.pack('<I', 1))
     title = b'LibreCalc emulator test'
     encoded = url.encode()
-    for key, value in [(b'browser/host', host.encode()),
-                       (b'browser/quality', b'\x04'),
+    records = [(b'browser/quality', b'\x04'),
                        (b'browser/history_index', struct.pack('<I', 1)),
-                       (b'browser/history/000', bytes([len(title)]) + struct.pack('<H', len(encoded)) + title + encoded)]:
+                       (b'browser/history/000', bytes([len(title)]) + struct.pack('<H', len(encoded)) + title + encoded)]
+    if host is not None:
+        records.append((b'browser/host', host.encode()))
+    for key, value in records:
         header = struct.pack('<BBH', len(key), 0, len(value))
         log.extend(header + struct.pack('<I', zlib.crc32(header + key + value) ^ 0xffffffff) + key + value)
     image[STORAGE_OFFSET:STORAGE_OFFSET + len(log)] = log
@@ -84,7 +86,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix='lcnet-emulator-') as directory:
             path = Path(directory)
-            host = 'ws://127.0.0.1:9222/'
+            host = None
             if args.direct:
                 from lcgateway import Chromium
                 from lcnet import chromium_executable
@@ -105,8 +107,12 @@ def main():
                 emulator = subprocess.Popen(['timeout', '85' if args.interactive or args.menus else '60', str(args.emulator.resolve()), '--usbip-serve',
                                              str(args.firmware.resolve()), str(path/'external.bin'), str(port)],
                                             env=env, stdout=emulator_log, stderr=subprocess.STDOUT)
-                bridge = subprocess.Popen([sys.executable, str(ROOT/'tools/lcnet.py'), '--emulator', '--port', str(port),
-                                           '--profile', str(path/'profile'), '--verbose'], stdout=bridge_log, stderr=subprocess.STDOUT)
+                bridge_args = [sys.executable, str(ROOT/'tools/lcnet.py'), '--emulator', '--port', str(port),
+                               '--profile', str(path/'profile'), '--verbose']
+                if args.direct:
+                    # Simulate an adapter without discovery, so the saved address is used.
+                    bridge_args.append('--no-discovery')
+                bridge = subprocess.Popen(bridge_args, stdout=bridge_log, stderr=subprocess.STDOUT)
                 success = False
                 expected = ['green', 'blue', 'yellow', 'orange', 'blue'] if args.interactive else ['green']
                 seen = []

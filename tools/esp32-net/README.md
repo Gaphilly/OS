@@ -46,6 +46,7 @@ host reset the device), the ESP closes every socket.
 | `0x03` join | name, a NUL byte, password (empty for an open network) | none; poll info until connected |
 | `0x04` leave | none | none; the ESP also forgets the network |
 | `0x05` resend | none | the last reply again, as it was |
+| `0x06` discover browser (optional) | none | advertised browser WebSocket URL in UTF-8, supported by the laptop bridge; the ESP32 may reject this command |
 | `0x10` resolve | host name | IPv4 address (4 bytes) |
 | `0x11` open | kind (0 TCP, 1 TLS), port (2 bytes), host name | handle |
 | `0x12` send | the bytes, with the handle in the header | none; all bytes were sent |

@@ -700,6 +700,10 @@
     "no_memory": "Not enough memory to start Python"
   },
   "browser": {
+    "manual_only": "Manual only",
+    "automatic_server": "Automatic",
+    "manual_server": "Manual server",
+    "detected_server": "Laptop (auto)",
     "bookmark_failed": "Bookmark could not be saved",
     "peak_frame": "Peak frame",
     "previous_page": "Previous page",

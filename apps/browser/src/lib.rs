@@ -23,6 +23,7 @@ use n0120_hardware::{
 librecalc_abi::app!("apps.browser", main, graphite_ui::app_icon(Icon::Globe, 0));
 
 const HOST: &[u8] = b"browser/host";
+const AUTO_SERVER: &[u8] = b"browser/auto_server";
 const USER: &[u8] = b"browser/user";
 const PASSWORD: &[u8] = b"browser/password";
 const QUALITY: &[u8] = b"browser/quality";
@@ -204,6 +205,7 @@ impl Stats {
 
 struct Browser {
     socket: net::Socket,
+    detected_server: bool,
     session: String,
     target: String,
     id: u32,
@@ -235,14 +237,37 @@ struct Browser {
 
 impl Browser {
     fn connect(url: &str) -> Result<Browser, &'static str> {
-        let (host, user) = (stored(HOST), stored(USER));
+        let host = stored(HOST);
+        let user = stored(USER);
+        let password = stored(PASSWORD);
+        if enabled(AUTO_SERVER, true) {
+            if let Some(detected) = net::discover_browser() {
+                match Self::connect_to(url, &detected, "", "", true) {
+                    Ok(browser) => return Ok(browser),
+                    Err(why) if host.is_empty() || (host == detected && user.is_empty()) => {
+                        return Err(why);
+                    }
+                    Err(_) => {} // Try the saved manual server next.
+                }
+            }
+        }
+        Self::connect_to(url, &host, &user, &password, false)
+    }
+
+    fn connect_to(
+        url: &str,
+        host: &str,
+        user: &str,
+        password: &str,
+        detected_server: bool,
+    ) -> Result<Browser, &'static str> {
         if host.is_empty() {
             return Err("browser.no_server");
         }
         let login = if user.is_empty() {
             String::new()
         } else {
-            format!("{user}:{}", stored(PASSWORD))
+            format!("{user}:{password}")
         };
         let separator = if host.contains('?') { '&' } else { '?' };
         let launch = "%7B%22args%22%3A%5B%22--window-size%3D320%2C216%22%5D%7D";
@@ -254,6 +279,7 @@ impl Browser {
         let width = if mobile { WIDTHS[0] } else { WIDTHS[2] };
         let mut browser = Browser {
             socket,
+            detected_server,
             session: String::new(),
             target: String::new(),
             id: 0,
@@ -1554,7 +1580,15 @@ fn main() -> u32 {
                                 }
                             }
                             Action::Wifi => network.as_str(),
-                            Action::Server => host.as_str(),
+                            Action::Server => {
+                                if browser.as_ref().is_some_and(|open| open.detected_server) {
+                                    s.t("browser.detected_server")
+                                } else if host.is_empty() && enabled(AUTO_SERVER, true) {
+                                    s.t("browser.automatic_server")
+                                } else {
+                                    host.as_str()
+                                }
+                            }
                             _ => "",
                         };
                         if ui.list_row(icon, s.t(label), value).clicked {
@@ -1650,20 +1684,47 @@ fn main() -> u32 {
                 }
             }
             (Action::Wifi, _) if wifi() => Err(""),
-            (Action::Server, _) => {
-                let mut server = [
-                    (s.t("browser.host"), host),
-                    (s.t("browser.user"), stored(USER)),
-                    (s.t("browser.password"), stored(PASSWORD)),
+            (Action::Server, open) => {
+                let automatic = enabled(AUTO_SERVER, true);
+                let choices = [
+                    (
+                        s.t("browser.automatic_server"),
+                        if automatic { "▶" } else { "" },
+                    ),
+                    (s.t("browser.manual_server"), ""),
+                    (s.t("browser.manual_only"), if automatic { "" } else { "▶" }),
                 ];
-                match fields(s.t("browser.server"), &mut server) {
-                    true => {
-                        for (key, (_, value)) in [HOST, USER, PASSWORD].into_iter().zip(&server) {
-                            let _ = librecalc_abi::store_set(key, value.trim().as_bytes());
+                match pick(s.t("browser.server"), &choices) {
+                    Some(0) => {
+                        save_flag(AUTO_SERVER, true);
+                        if let Some(open) = open {
+                            url.clone_from(&open.url);
                         }
                         Err("")
                     }
-                    false => Ok(()),
+                    Some(choice @ (1 | 2)) => {
+                        let mut server = [
+                            (s.t("browser.host"), host),
+                            (s.t("browser.user"), stored(USER)),
+                            (s.t("browser.password"), stored(PASSWORD)),
+                        ];
+                        if fields(s.t("browser.manual_server"), &mut server) {
+                            for (key, (_, value)) in [HOST, USER, PASSWORD].into_iter().zip(&server)
+                            {
+                                let _ = librecalc_abi::store_set(key, value.trim().as_bytes());
+                            }
+                            if choice == 2 {
+                                save_flag(AUTO_SERVER, false);
+                            }
+                            if let Some(open) = open {
+                                url.clone_from(&open.url);
+                            }
+                            Err("")
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => Ok(()),
                 }
             }
             (Action::Connect, _) => Err(""),

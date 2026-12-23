@@ -22,6 +22,7 @@ VID, PID = 0x0483, 0xA291
 OK, BAD_REQUEST, NO_WIFI, NOT_FOUND, FAILED, BAD_HANDLE, CLOSED, TOO_LARGE = range(8)
 NETWORK = b"Laptop"
 CHROME_HOST, CHROME_PORT = "127.0.0.1", 9222
+DISCOVER_BROWSER = 0x06
 LOG = logging.getLogger("lcnet")
 
 
@@ -56,8 +57,9 @@ class Connection:
 
 
 class Network:
-    def __init__(self, chromium, profile=None):
+    def __init__(self, chromium, profile=None, advertise=True):
         self.chromium = chromium
+        self.advertise = advertise
         self.profile = profile
         self.sockets = {}
         self.connected = True
@@ -81,6 +83,18 @@ class Network:
             self.connected = False
             self.close()
             return OK, b""
+        if command == DISCOVER_BROWSER:
+            if handle or data:
+                return BAD_REQUEST, b""
+            if not self.connected:
+                return NO_WIFI, b""
+            if not self.advertise or not self.chromium or not shutil.which(str(self.chromium)):
+                return NOT_FOUND, b""
+            try:
+                import lcgateway  # Check that the gateway's dependencies are installed.
+            except ImportError:
+                return NOT_FOUND, b""
+            return OK, f"ws://{CHROME_HOST}:{CHROME_PORT}/".encode()
         if command in (0x10, 0x11) and not self.connected:
             return NO_WIFI, b""
         if command == 0x10:
@@ -136,13 +150,15 @@ class Network:
         gateway = None
         try:
             if not data[0] and (host, port) == (CHROME_HOST, CHROME_PORT):
+                if not self.chromium:
+                    return NOT_FOUND, b""
                 from lcgateway import Gateway, default_profile
                 gateway = Gateway(self.chromium, self.profile or default_profile())
                 port = gateway.port
             self.sockets[handle] = Connection(host, port, bool(data[0]), gateway)
             LOG.info("opened socket %d to %s:%d", handle, host, port)
             return OK, bytes([handle])
-        except OSError as error:
+        except (OSError, ImportError) as error:
             LOG.warning("cannot connect to %s:%d: %s", host, port, error)
             if gateway:
                 gateway.close()
@@ -199,8 +215,8 @@ class Protocol:
             yield self.last_reply or self.reply(BAD_REQUEST)
 
 
-def serve_usb(usb, device, chromium, profile):
-    network = Network(chromium, profile)
+def serve_usb(usb, device, chromium, profile, advertise=True):
+    network = Network(chromium, profile, advertise)
     protocol = Protocol(network)
     try:
         try:
@@ -229,12 +245,12 @@ def serve_usb(usb, device, chromium, profile):
         usb.util.dispose_resources(device)
 
 
-def serve_emulator(host, port, chromium, profile):
+def serve_emulator(host, port, chromium, profile, advertise=True):
     from lcpy import UsbIpDevice, BULK_ENDPOINT
     LOG.info("waiting for emulator USB/IP at %s:%d", host, port)
     try:
         while True:
-            network = Network(chromium, profile)
+            network = Network(chromium, profile, advertise)
             protocol = Protocol(network)
             device = None
             try:
@@ -276,6 +292,7 @@ def main():
     parser.add_argument("--chromium", default=chromium_executable(),
                         help="path to the installed Chromium executable")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--no-discovery", action="store_true", help="require manual browser server configuration")
     parser.add_argument("--profile", type=Path, help="dedicated persistent LibreCalc Chromium profile")
     parser.add_argument("--gateway", action="store_true", help="serve the Chromium gateway for an ESP32")
     parser.add_argument("--listen", default="127.0.0.1", help="gateway listening address")
@@ -286,7 +303,7 @@ def main():
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s: %(message)s")
     logging.getLogger("websockets").setLevel(logging.WARNING)
     logging.getLogger("PIL").setLevel(logging.WARNING)
-    if not args.chromium:
+    if args.gateway and not args.chromium:
         parser.error("install Chromium or supply --chromium PATH")
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -307,14 +324,17 @@ def main():
             gateway.close()
         return
     if args.emulator:
-        serve_emulator(args.host, args.port or 3240, args.chromium, args.profile)
+        serve_emulator(args.host, args.port or 3240, args.chromium, args.profile, not args.no_discovery)
         return
     try:
         import usb.core
         import usb.util
     except ImportError:
         parser.error("PyUSB is required (python3 -m pip install pyusb)")
-    LOG.info("Browser server: ws://%s:%d/ (leave username and password empty)", CHROME_HOST, CHROME_PORT)
+    if args.chromium and not args.no_discovery:
+        LOG.info("Automatic browser server: ws://%s:%d/", CHROME_HOST, CHROME_PORT)
+    else:
+        LOG.info("Automatic browser discovery disabled; configure a manual server on the calculator")
     LOG.info("waiting for LibreCalc USB device %04x:%04x", VID, PID)
     try:
         while True:
@@ -332,7 +352,7 @@ def main():
                     usb.util.dispose_resources(device)
                     time.sleep(0.5)
                     continue
-                serve_usb(usb, device, args.chromium, args.profile)
+                serve_usb(usb, device, args.chromium, args.profile, not args.no_discovery)
             except (usb.core.USBError, OSError) as error:
                 if getattr(error, "errno", None) == errno.EACCES:
                     LOG.error("USB access denied; check the 0483:a291 udev rule and reconnect the calculator")

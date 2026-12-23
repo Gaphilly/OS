@@ -63,13 +63,11 @@ From the OS repository:
 
 If Chromium is installed under a different name or location, supply `--chromium /path/to/chromium`. Use `--verbose` to see additional connection diagnostics. The bridge waits for the calculator, ignores its DFU interface, and reconnects automatically if the USB device is unplugged or the active application changes.
 
-### 4. Configure Browser
+### 4. Open Browser
 
-1. Connect the calculator to the computer and open **Browser**.
-2. Open the **Server** menu (press Toolbox first if a page is showing).
-3. Enter `ws://127.0.0.1:9222/` in **Host**.
-4. Leave **User** and **Password** empty and save with OK or EXE.
-5. Select **Connect** if the browser does not connect automatically.
+Connect the calculator to the computer and open **Browser**. The default **Automatic** server mode discovers the local Chromium gateway from the USB bridge and connects directly. No host, username or password needs to be entered.
+
+If discovery is unavailable or the discovered gateway fails, Browser tries the saved manual server. To edit it, open **Toolbox → Server → Manual server**; for the laptop gateway the manual address is `ws://127.0.0.1:9222/` with an empty username and password. Select **Manual only** if you want to disable discovery and force a configured server. Select **Automatic** again to restore discovery. Manual settings are retained separately when using a discovered gateway.
 
 The Wi-Fi menu may show `Laptop` as the network name. The loopback address is a reserved endpoint understood by the bridge; it automatically discovers the real Chromium DevTools socket. Chromium uses a dedicated persistent LibreCalc profile by default, so site logins survive restarts and your personal browser sessions remain separate. Use **Private browsing** for an isolated temporary profile. The bridge never opens a public listening service. The `--profile` option chooses a different empty, dedicated profile directory.
 
@@ -77,7 +75,7 @@ Stop the bridge with Ctrl+C when finished. Stop it before using other LibreCalc 
 
 ### Using a remote server from the USB bridge
 
-The USB bridge also exposes generic TCP/TLS and DNS operations. If you already run Browserless elsewhere, enter its WebSocket URL in Browser's **Server** field using the same configuration described in Option B. This uses the computer's Internet connection and does not require launching local Chromium for that session.
+The USB bridge also exposes generic TCP/TLS and DNS operations. If you already run Browserless elsewhere, enter its WebSocket URL under **Toolbox → Server → Manual only** using the same configuration described in Option B. This uses the computer's Internet connection and does not require launching local Chromium for that session.
 
 ## Option B — ESP32-S3 Wi-Fi adapter
 
@@ -137,7 +135,7 @@ Use a private/trusted LAN for this plaintext WebSocket example. For Internet acc
 
 ### 4. Configure the Chromium server
 
-Open **Server** and enter your actual Browserless WebSocket URL as the host, for example:
+Open **Server → Manual server** and enter your actual Browserless WebSocket URL as the host, for example:
 
 ```text
 ws://192.168.1.100:3000/chromium?token=YOUR_TOKEN
@@ -221,7 +219,7 @@ The calculator's browser tests cover PNG filters, WebSocket message fragmentatio
 
 ### Headless USB/IP testing
 
-Build the [N120 emulator](https://github.com/Dotmazy/N120-Emulator) alongside this checkout, then run `make all`. The automated test starts the emulator with a timeout, creates an isolated flash fixture and browser profile, and configures a local test page without touching real calculator storage:
+Build the [N120 emulator](https://github.com/Dotmazy/N120-Emulator) alongside this checkout, then run `make all`. The automated test starts the emulator with a timeout, creates an isolated flash fixture and browser profile, and configures a local test page without touching real calculator storage. The gateway test starts with no saved server address to verify discovery; the direct test disables discovery in the bridge to verify manual fallback:
 
 ```sh
 python3 tools/test_browser_emulator.py --interactive --output /tmp/lc-browser-test
@@ -233,7 +231,7 @@ Run these serially. The menu test captures the bookmarks and history screens and
 
 ### Enhanced frame protocol (version 1)
 
-The USB LCNT transport and WebSocket framing are unchanged. The gateway intercepts a small set of CDP-style methods under `LibreCalc`, and passes ordinary CDP methods through to Chromium. A capability request (`LibreCalc.getCapabilities`) enables the feature only when the server reports version 1; ordinary Chromium rejects the method and the firmware uses standard screencasts.
+The USB LCNT transport and WebSocket framing are unchanged. The optional LCNT command `0x06` (zero handle, empty request) returns an advertised browser WebSocket URL as UTF-8 when supported by the adapter. Older adapters can reject the command; the calculator then uses its saved manual server. The gateway intercepts a small set of CDP-style methods under `LibreCalc`, and passes ordinary CDP methods through to Chromium. A capability request (`LibreCalc.getCapabilities`) enables the feature only when the server reports version 1; ordinary Chromium rejects the method and the firmware uses standard screencasts.
 
 `LibreCalc.openSession` selects the persistent or private profile. `LibreCalc.configureStream` selects the active CDP session, quality, supersampling and frame epoch. `LibreCalc.pauseStream` stops the stream while opening a calculator menu. `LibreCalc.requestKeyframe` recovers when the current image is invalid, and `LibreCalc.ackFrame` acknowledges a decoded frame using its epoch and sequence.
 

@@ -700,6 +700,10 @@
     "no_memory": "Pas assez de mémoire pour lancer Python"
   },
   "browser": {
+    "manual_only": "Manuel uniquement",
+    "automatic_server": "Automatique",
+    "manual_server": "Serveur manuel",
+    "detected_server": "PC (auto)",
     "bookmark_failed": "Favori non enregistré",
     "peak_frame": "Image maximale",
     "previous_page": "Page précédente",

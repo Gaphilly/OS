@@ -7,6 +7,7 @@ use n0120_hardware::keyboard::Key;
 pub const INFO: u8 = 0x01;
 pub const SCAN: u8 = 0x02;
 pub const JOIN: u8 = 0x03;
+const DISCOVER_BROWSER: u8 = 0x06;
 const OPEN: u8 = 0x11;
 const SEND: u8 = 0x12;
 const RECEIVE: u8 = 0x13;
@@ -99,6 +100,28 @@ pub fn request(command: u8, handle: u8, data: &[u8]) -> Result<Vec<u8>, &'static
         }
     }
     Err("browser.no_adapter")
+}
+
+// Older adapters (including the ESP32) reject this optional command. Never send
+// stored manual credentials to an automatically advertised endpoint.
+pub fn discover_browser() -> Option<String> {
+    let data = request(DISCOVER_BROWSER, 0, &[]).ok()?;
+    let address = core::str::from_utf8(&data).ok()?;
+    valid_server_address(address).then(|| String::from(address))
+}
+
+fn valid_server_address(address: &str) -> bool {
+    if address.len() > 256
+        || address
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "ws" | "wss") && !rest.split(['/', '?']).next().unwrap_or("").is_empty()
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -330,6 +353,22 @@ mod tests {
             message: Vec::new(),
             incoming: None,
         })
+    }
+
+    #[test]
+    fn validates_discovered_server_address() {
+        assert!(valid_server_address("ws://127.0.0.1:9222/"));
+        assert!(valid_server_address("wss://example.org/chromium?token=abc"));
+        for invalid in [
+            "",
+            "ws://",
+            "ws://?token=foo",
+            "https://example.org",
+            "ws://foo\r\nHeader: bad",
+            "ws://foo bar",
+        ] {
+            assert!(!valid_server_address(invalid));
+        }
     }
 
     #[test]
