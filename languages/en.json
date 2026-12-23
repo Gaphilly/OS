@@ -271,13 +271,13 @@
     "mass_number": "A (Mass number)",
     "molar_mass": "M (Molar mass)",
     "configuration": "EC (Electron config.)",
-    "electronegativity": "χ (Electronegativity)",
+    "electronegativity": "chi (Electronegativity)",
     "family": "Category",
     "radius": "r (Atomic radius)",
     "state": "State",
     "melting": "Tm (Melting point)",
     "boiling": "Tb (Boiling point)",
-    "density": "ρ (Density)",
+    "density": "rho (Density)",
     "electron_affinity": "Eea (Electron affinity)",
     "ionisation": "Ei (Ionisation energy)",
     "conditions": "Values given for T = 0 °C and P = 1 atm",
@@ -408,7 +408,7 @@
   },
   "grapher": {
     "results": "Results",
-    "searching": "Searching…",
+    "searching": "Searching...",
     "tools": "Tools",
     "tabs": [
       "Functions",
@@ -700,6 +700,12 @@
     "no_memory": "Not enough memory to start Python"
   },
   "browser": {
+    "quality": "Image quality",
+    "quality_fast": "Fast (JPEG 60)",
+    "quality_balanced": "Balanced (JPEG 85)",
+    "quality_sharp": "Sharp (JPEG 100)",
+    "quality_lossless": "Lossless (PNG)",
+    "frame_too_large": "Image too large. Choose a lower quality.",
     "connecting": "Connecting...",
     "scanning": "Looking for networks...",
     "joining": "Joining {name}...",

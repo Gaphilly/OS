@@ -271,13 +271,13 @@
     "mass_number": "A (Massagetal)",
     "molar_mass": "M (Molaire massa)",
     "configuration": "EC (Elektronenconfig.)",
-    "electronegativity": "χ (Elektronegativiteit)",
+    "electronegativity": "chi (Elektronegativiteit)",
     "family": "Categorie",
     "radius": "r (Atoomstraal)",
     "state": "Fase",
     "melting": "Ts (Smeltpunt)",
     "boiling": "Tk (Kookpunt)",
-    "density": "ρ (Dichtheid)",
+    "density": "rho (Dichtheid)",
     "electron_affinity": "Eea (Elektronenaffiniteit)",
     "ionisation": "Ei (Ionisatie-energie)",
     "conditions": "Waarden voor T = 0 °C en P = 1 atm",
@@ -408,7 +408,7 @@
   },
   "grapher": {
     "results": "Resultaten",
-    "searching": "Zoeken…",
+    "searching": "Zoeken...",
     "tools": "Gereedschap",
     "tabs": [
       "Functies",
@@ -700,6 +700,12 @@
     "no_memory": "Niet genoeg geheugen om Python te starten"
   },
   "browser": {
+    "quality": "Beeldkwaliteit",
+    "quality_fast": "Snel (JPEG 60)",
+    "quality_balanced": "Gebalanceerd (JPEG 85)",
+    "quality_sharp": "Scherp (JPEG 100)",
+    "quality_lossless": "Verliesvrij (PNG)",
+    "frame_too_large": "Afbeelding te groot. Kies een lagere kwaliteit.",
     "connecting": "Verbinden...",
     "scanning": "Netwerken zoeken...",
     "joining": "Verbinden met {name}...",

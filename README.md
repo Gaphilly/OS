@@ -49,6 +49,15 @@ The bootloader's DFU menu entry writes only external flash (`0x90000000`), so us
 the LED turns blue and the STM32 ROM DFU bootloader starts. Flash
 `build/librecalc-bootloader.dfu` from there.
 
+## Web browser
+
+LibreCalc's Browser displays Chromium-rendered web pages. Connect a laptop directly over USB
+or use an ESP32-S3 Wi-Fi adapter with a reachable Chromium server. The USB bridge can render
+pages locally with installed Chromium and has shown noticeably lower latency in practical use.
+
+See the [browser guide](docs/browser.md) for both installation methods, server setup, controls,
+image quality settings and troubleshooting.
+
 ## External apps (NWA)
 
 LibreCalc runs NumWorks external apps (`.nwa`). `tools/lcnwa.py` links them with LibreCalc's EADK
