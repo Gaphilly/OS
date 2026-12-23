@@ -244,6 +244,7 @@
     ]
   },
   "clock": {
+    "title": "Klok en stopwatch",
     "clock": "Klok",
     "stopwatch": "Stopwatch",
     "running": "Loopt...",
@@ -759,7 +760,6 @@
   "apps": {
     "home": "Start",
     "calculation": "Rekenen",
-    "clock": "Klok",
     "elements": "Elementen",
     "redox": "Redox",
     "units": "Eenheden",

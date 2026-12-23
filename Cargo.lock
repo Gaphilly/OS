@@ -735,16 +735,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "librecalc-clock"
-version = "0.1.0"
-dependencies = [
- "graphite-ui",
- "librecalc-abi",
- "librecalc-i18n",
- "n0120-hardware",
-]
-
-[[package]]
 name = "librecalc-eadk"
 version = "1.0.1"
 dependencies = [

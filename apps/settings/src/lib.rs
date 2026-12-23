@@ -8,6 +8,8 @@ use n0120_hardware::keyboard::Key;
 
 extern crate alloc;
 
+mod clock;
+
 use alloc::format;
 use alloc::string::ToString;
 use graphite_ui::{Align, Font, Icon, Ui};
@@ -25,6 +27,7 @@ enum Page {
     Math,
     Display,
     System,
+    Clock,
     Precision,
     Time,
     About,
@@ -121,7 +124,7 @@ const CONTRIBUTORS: &[Contributor] = &[
 fn depth(page: Page) -> u8 {
     match page {
         Page::Main => 0,
-        Page::Math | Page::Display | Page::System | Page::About | Page::Storage => 1,
+        Page::Math | Page::Display | Page::System | Page::Clock | Page::About | Page::Storage => 1,
         Page::Precision
         | Page::Time
         | Page::Contributors
@@ -136,6 +139,7 @@ fn main() -> u32 {
     let mut precision_input = get_precision().to_string();
     let mut precision_error = false;
     let mut storage = storage::Storage::default();
+    let mut clock = clock::Clock::default();
     let mut shown = page;
 
     graphite_ui::run(|ui| {
@@ -166,6 +170,7 @@ fn main() -> u32 {
             Page::Math => s.t("settings.math"),
             Page::Display => s.t("settings.display"),
             Page::System => s.t("settings.system"),
+            Page::Clock => s.t("clock.title"),
             Page::Precision => s.t("settings.precision_title"),
             Page::Time => s.t("settings.set_time"),
             Page::About => s.t("settings.about"),
@@ -176,6 +181,11 @@ fn main() -> u32 {
             Page::StorageSlot(slot) => storage::slot_name(s, slot),
         };
         ui.status_bar(title);
+
+        if page == Page::Clock {
+            clock.show(ui, s);
+            return;
+        }
 
         let surface = ui.theme.surface;
         let secondary = ui.theme.secondary;
@@ -215,6 +225,14 @@ fn main() -> u32 {
                         .clicked
                     {
                         page = Page::Storage;
+                    }
+
+                    if ui
+                        .list_row(Icon::CircleDashed, s.t("clock.title"), "2")
+                        .clicked
+                    {
+                        clock.open();
+                        page = Page::Clock;
                     }
 
                     if ui
@@ -500,6 +518,8 @@ fn main() -> u32 {
                         page = Page::Main;
                     }
                 }
+
+                Page::Clock => {}
 
                 Page::Contributors => {
                     for contrib in CONTRIBUTORS {
