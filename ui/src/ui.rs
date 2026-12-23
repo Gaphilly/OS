@@ -123,6 +123,27 @@ const SCREEN: Rect = Rect {
 /// to the display right away: the display keeps the picture, so the kit needs no copy of it.
 /// `render` and `slide` are never inlined, so the buffer is only on the stack while they draw.
 const ROWS: i16 = 6;
+/// Press feedback: selector grows by 3 px over 70 ms, then settles back in 160 ms.
+const PRESS_IN_US: u64 = 70_000;
+const PRESS_OUT_US: u64 = 160_000;
+const PRESS_PAD: i16 = 3;
+
+#[derive(Clone, Copy)]
+struct Press {
+    key: i32,
+    start: u64,
+    release: Option<(u64, i32)>,
+}
+
+fn press_curve(start: u64, now: u64, duration: u64) -> i32 {
+    if now <= start {
+        return 0;
+    }
+    let t = (now.saturating_sub(start).min(duration) * 1000 / duration) as i32;
+    let inv = 1000 - t;
+    let inv2 = inv * inv / 1000;
+    1000 - inv2 * inv2 / 1000
+}
 
 #[derive(Clone, Copy, Default)]
 pub enum Align {
@@ -183,9 +204,9 @@ pub struct Ui {
     motions: Vec<Motion>,
     motion: usize,
     highlight: Motion,
-    /// The focus box, its radius and clip, a key that changes when it moves (it slides then), and
-    /// whether it is only a ring.
-    focused: Option<(Rect, u16, Rect, i32, bool)>,
+    /// The focus box, its radius, a key that changes when it moves (it slides then), and whether
+    /// it is only a ring.
+    focused: Option<(Rect, u16, i32, bool)>,
     clip: Rect,
     now: u64,
     animating: bool,
@@ -200,6 +221,12 @@ pub struct Ui {
     repeat: (u64, u32),
     exit: Option<u32>,
     entrance: Option<i16>,
+    /// The arriving screen's selector target, kept while the slide runs.
+    pending_focus: Option<(Rect, u16, i32, bool)>,
+    /// Expansion of the selector while OK/EXE is held on a control that stays on screen.
+    press: Option<Press>,
+    /// Key of the selector target seen on the previous frame.
+    last_focus_key: Option<i32>,
     failed: Option<(u32, Error)>,
     unsaved: Unsaved,
     pub(crate) math_input: Option<crate::widgets::MathInput>,
@@ -399,55 +426,7 @@ pub fn run(mut app: impl FnMut(&mut Ui)) -> u32 {
             ui.arrange(overlay, rect);
         }
         ui.elements.clear();
-        if let Some((rect, radius, clip, key, only_ring)) = ui.focused.take() {
-            let Theme {
-                accent,
-                focus,
-                focus_alpha,
-                ring,
-                ring_alpha,
-                ..
-            } = ui.theme;
-            let rect = ui.highlight.at(key, rect, ui.now, 150, &mut ui.animating);
-            if only_ring {
-                let inner = Rect {
-                    x: rect.x + 1,
-                    y: rect.y + 1,
-                    width: rect.width - 2,
-                    height: rect.height - 2,
-                };
-                for (rect, radius) in [(rect, radius), (inner, radius.saturating_sub(1))] {
-                    let shape = Shape::Outline { radius, alpha: 255 };
-                    ui.commands.push(Command {
-                        rect,
-                        clip,
-                        color: accent,
-                        shape,
-                    });
-                }
-            } else {
-                let shape = Shape::Fill {
-                    radius,
-                    alpha: focus_alpha,
-                };
-                ui.commands.push(Command {
-                    rect,
-                    clip,
-                    color: focus,
-                    shape,
-                });
-                let shape = Shape::Outline {
-                    radius,
-                    alpha: ring_alpha,
-                };
-                ui.commands.push(Command {
-                    rect,
-                    clip,
-                    color: ring,
-                    shape,
-                });
-            }
-        }
+        ui.focus_selector();
 
         let (focus, range) = match (ui.modal.take(), ui.behind) {
             (Some(range), None) => {
@@ -476,11 +455,25 @@ pub fn run(mut app: impl FnMut(&mut Ui)) -> u32 {
         }
         match ui.entrance.take() {
             Some(from) => {
-                slide(&ui.commands, from);
+                let pending_focus = ui.pending_focus.take();
+                let focus = pending_focus
+                    .map(|(rect, radius, _key, only_ring)| (rect, radius, only_ring));
+                slide(&ui.commands, from, focus, ui.theme);
                 ui.held = librecalc_abi::wait_event(ui.held, 0).unwrap_or(ui.held);
                 if ui.held & (0b1111 | 1 << Key::Backspace as u8) != 0 {
                     // A key still down from the old screen is not a new press: give it a fresh repeat delay.
                     ui.repeat = (librecalc_abi::uptime().unwrap_or(0) + 400_000, 0);
+                }
+                if let Some((rect, _radius, key, _only_ring)) = pending_focus {
+                    let now = librecalc_abi::uptime().unwrap_or(0);
+                    ui.highlight = Motion {
+                        key,
+                        to: rect,
+                        gap: Rect::default(),
+                        start: now,
+                        duration: 1,
+                    };
+                    ui.animating = true;
                 }
             }
             None => {
@@ -520,8 +513,10 @@ pub fn next_keys(held: &mut u64, repeat: &mut (u64, u32), animating: bool, repai
         }
         // A modifier turning off presses nothing, but the status bar still has to show it.
         let modifiers = keys >> Key::ShiftOn as u8 != *held >> Key::ShiftOn as u8;
+        // Releasing OK/EXE gives a frame so the press feedback can settle back.
+        let released = *held & !keys & ((1 << Key::OK as u8) | (1 << Key::EXE as u8));
         *held = keys;
-        if pressed != 0 || modifiers || animating || after >= deadline {
+        if pressed != 0 || modifiers || released != 0 || animating || after >= deadline {
             return pressed;
         }
     }
@@ -554,10 +549,28 @@ fn render(commands: &[Command], previous: &[Command]) {
 }
 
 /// Slides the screen in from `from`, drawing the part that is in view again for every frame.
+/// If the arriving page has a focused control, its selector morphs into place during the slide
+/// and is exact by the last frame, so the transition adds no time after the slide.
 #[inline(never)]
 #[shared("librecalc_ui_slide")]
-fn slide(commands: &[Command], from: i16) {
+fn slide(
+    commands: &[Command],
+    from: i16,
+    focus: Option<(Rect, u16, bool)>,
+    theme: Theme,
+) {
+    const DURATION_US: u64 = 260_000;
     let mut pixels = [0; 320 * ROWS as usize];
+    let mut overlay: Vec<Command> = Vec::with_capacity(4);
+    let start = librecalc_abi::uptime().unwrap_or(0);
+    let bounds = focus
+        .map(|(target, ..)| {
+            (
+                (target.y - 8).max(0),
+                (target.y + target.height + 8).min(240),
+            )
+        })
+        .unwrap_or((0, 0));
     let to = Rect {
         x: from,
         ..Rect::default()
@@ -570,6 +583,12 @@ fn slide(commands: &[Command], from: i16) {
     loop {
         let (now, mut moving) = (librecalc_abi::uptime().unwrap_or(0), false);
         let x = motion.value(0, now, 260, &mut moving);
+        overlay.clear();
+        if let Some((target, radius, only_ring)) = focus {
+            let elapsed = now.saturating_sub(start).min(DURATION_US);
+            let t = elapsed as f32 / DURATION_US as f32;
+            selector_overlay(&mut overlay, target, radius, only_ring, t, theme);
+        }
         let shown = Rect {
             x: (-x).max(0),
             y: 0,
@@ -578,9 +597,14 @@ fn slide(commands: &[Command], from: i16) {
         };
         let pixels = &mut pixels[..shown.width as usize * ROWS as usize];
         let _ = librecalc_abi::display_wait_for_vblank();
-        for y in (0..240).step_by(ROWS as usize) {
+        // Bottom up: do not write rows while the panel is scanning them right after the vblank.
+        for row in (0..(240 / ROWS)).rev() {
+            let y = row * ROWS;
             let area = Rect { y, ..shown };
             draw(commands, pixels, area);
+            if !overlay.is_empty() && y + ROWS > bounds.0 && y < bounds.1 {
+                draw(&overlay, pixels, area);
+            }
             let _ = librecalc_abi::display_push_rect(
                 Rect {
                     x: x.max(0),
@@ -595,7 +619,227 @@ fn slide(commands: &[Command], from: i16) {
     }
 }
 
+/// The incoming selector at slide progress `t`: outline closes from 8 px around the target and
+/// its focus fill fades in underneath. At `t == 1` it is exactly the normal focus selector.
+fn selector_overlay(
+    out: &mut Vec<Command>,
+    target: Rect,
+    radius: u16,
+    only_ring: bool,
+    t: f32,
+    theme: Theme,
+) {
+    let Theme {
+        accent,
+        focus,
+        focus_alpha,
+        ring,
+        ring_alpha,
+        ..
+    } = theme;
+    let p = if t < 1.0 { t.max(0.0) } else { 1.0 };
+    let ease = p * p * (3.0 - 2.0 * p);
+    let outward = 1.0 - ease;
+    let ox0 = (target.x - 8).max(0);
+    let oy0 = (target.y - 8).max(0);
+    let ox1 = (target.x + target.width + 8).min(320);
+    let oy1 = (target.y + target.height + 8).min(240);
+    let lerp = |out: i16, target: i16| -> i16 {
+        (f32::from(target) + (f32::from(out) - f32::from(target)) * outward + 0.5) as i16
+    };
+    let rect = Rect {
+        x: lerp(ox0, target.x),
+        y: lerp(oy0, target.y),
+        width: lerp(ox1 - ox0, target.width),
+        height: lerp(oy1 - oy0, target.height),
+    };
+    let rad = (f32::from(radius) + 4.0 * outward + 0.5) as u16;
+    if only_ring {
+        let fade = if p < 0.25 { p / 0.25 } else { 1.0 };
+        let alpha = (fade * 255.0 + 0.5) as u8;
+        let inner = Rect {
+            x: rect.x + 1,
+            y: rect.y + 1,
+            width: rect.width - 2,
+            height: rect.height - 2,
+        };
+        for (rect, radius) in [(rect, rad), (inner, rad.saturating_sub(1))] {
+            out.push(Command {
+                rect,
+                clip: SCREEN,
+                color: accent,
+                shape: Shape::Outline { radius, alpha },
+            });
+        }
+        return;
+    }
+    let fill_p = if p <= 0.08 {
+        0.0
+    } else if p >= 0.72 {
+        1.0
+    } else {
+        let q = (p - 0.08) / 0.64;
+        q * q * (3.0 - 2.0 * q)
+    };
+    let fill_alpha = (f32::from(focus_alpha) * fill_p + 0.5) as u8;
+    if fill_alpha > 0 {
+        out.push(Command {
+            rect: target,
+            clip: SCREEN,
+            color: focus,
+            shape: Shape::Fill {
+                radius,
+                alpha: fill_alpha,
+            },
+        });
+    }
+    let rise = if p < 0.18 { p / 0.18 } else { 1.0 };
+    let settle = if p > 0.72 {
+        let q = (p - 0.72) / 0.28;
+        let s = q * q * (3.0 - 2.0 * q);
+        f32::from(ring_alpha) + (255.0 - f32::from(ring_alpha)) * (1.0 - s)
+    } else {
+        255.0
+    };
+    let alpha = (rise * settle + 0.5) as u8;
+    if alpha > 0 && rect.width > 2 && rect.height > 2 {
+        out.push(Command {
+            rect,
+            clip: SCREEN,
+            color: ring,
+            shape: Shape::Outline {
+                radius: rad,
+                alpha,
+            },
+        });
+    }
+}
+
 impl Ui {
+    /// Draws the focus selector for this frame: saved during a slide, grown while OK/EXE is
+    /// held on a control that stays on screen, or drawn at its target.
+    #[shared("librecalc_ui_focus", Ui)]
+    pub fn focus_selector(&mut self) {
+        if let Some((rect, radius, key, only_ring)) = self.focused.take() {
+            if self.entrance.is_some() {
+                self.pending_focus = Some((rect, radius, key, only_ring));
+                self.press = None;
+                self.last_focus_key = None;
+            } else {
+                let press_keys = (1u64 << Key::OK as u8) | (1u64 << Key::EXE as u8);
+                let held_down = self.held & press_keys != 0;
+                let pressed_now = self.keys & press_keys != 0;
+                if self.press.map_or(false, |press| press.key != key) {
+                    self.press = None;
+                }
+                if self.press.is_none() && pressed_now && self.last_focus_key == Some(key) {
+                    self.press = Some(Press {
+                        key,
+                        start: self.now,
+                        release: None,
+                    });
+                }
+                self.last_focus_key = Some(key);
+                let mut done = false;
+                let mut pad = 0i16;
+                if let Some(press) = self.press.as_mut() {
+                    if press.release.is_none() && !held_down {
+                        let grow = press_curve(press.start, self.now, PRESS_IN_US);
+                        press.release = Some((self.now, grow));
+                    }
+                    match press.release {
+                        None => {
+                            let grow = press_curve(press.start, self.now, PRESS_IN_US);
+                            if grow < 1000 {
+                                self.animating = true;
+                            }
+                            pad = (i32::from(PRESS_PAD) * grow / 1000) as i16;
+                        }
+                        Some((release_start, from)) => {
+                            if self.now.saturating_sub(release_start) >= PRESS_OUT_US {
+                                done = true;
+                            } else {
+                                let back = press_curve(release_start, self.now, PRESS_OUT_US);
+                                pad = (i32::from(PRESS_PAD) * from / 1000 * (1000 - back) / 1000)
+                                    as i16;
+                                self.animating = true;
+                            }
+                        }
+                    }
+                }
+                if done {
+                    self.press = None;
+                }
+                let Theme {
+                    accent,
+                    focus,
+                    focus_alpha,
+                    ring,
+                    ring_alpha,
+                    ..
+                } = self.theme;
+                let rect = self.highlight.at(key, rect, self.now, 150, &mut self.animating);
+                let (rect, radius) = if pad > 0 {
+                    let x0 = (rect.x - pad).max(0);
+                    let y0 = (rect.y - pad).max(0);
+                    let x1 = (rect.x + rect.width + pad).min(320);
+                    let y1 = (rect.y + rect.height + pad).min(240);
+                    (
+                        Rect {
+                            x: x0,
+                            y: y0,
+                            width: (x1 - x0).max(0),
+                            height: (y1 - y0).max(0),
+                        },
+                        radius.saturating_add(pad as u16),
+                    )
+                } else {
+                    (rect, radius)
+                };
+                if only_ring {
+                    let inner = Rect {
+                        x: rect.x + 1,
+                        y: rect.y + 1,
+                        width: rect.width - 2,
+                        height: rect.height - 2,
+                    };
+                    for (rect, radius) in [(rect, radius), (inner, radius.saturating_sub(1))] {
+                        let shape = Shape::Outline { radius, alpha: 255 };
+                        self.commands.push(Command {
+                            rect,
+                            clip: SCREEN,
+                            color: accent,
+                            shape,
+                        });
+                    }
+                } else {
+                    let shape = Shape::Fill {
+                        radius,
+                        alpha: focus_alpha,
+                    };
+                    self.commands.push(Command {
+                        rect,
+                        clip: SCREEN,
+                        color: focus,
+                        shape,
+                    });
+                    let shape = Shape::Outline {
+                        radius,
+                        alpha: ring_alpha,
+                    };
+                    self.commands.push(Command {
+                        rect,
+                        clip: SCREEN,
+                        color: ring,
+                        shape,
+                    });
+                }
+            }
+        } else {
+            self.press = None;
+            self.last_focus_key = None;
+        }    }
+
     pub fn column(&mut self) -> Node<'_> {
         self.push(Kind::Column)
     }
@@ -1007,7 +1251,7 @@ impl Ui {
                 ..inside
             };
             let key = (self.focus as i32) << 20 | i32::from(inside.x) << 10 | i32::from(inside.y);
-            self.focused = Some((target, radius, clip, key, ring));
+            self.focused = Some((target, radius, key, ring));
         }
         match *kind {
             Kind::Text(ref text, font) => draw(rect, color, Shape::Text(text.clone(), font)),
