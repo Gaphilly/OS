@@ -43,7 +43,7 @@ pub fn save_history(history: &[Entry]) {
         }
         put(&mut out, approx);
     }
-    let _ = librecalc_abi::store_set(HISTORY, &out);
+    graphite_ui::shared::save(HISTORY, &out);
 }
 
 pub fn load_history() -> Vec<Entry> {

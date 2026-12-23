@@ -3,6 +3,7 @@
 //! store key `var/<name>`. COPY is SHIFT + x,n,t and PASTE is SHIFT + toolbox, in every app.
 
 use alloc::{string::String, vec, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 use librecalc_shared::shared;
 use n0120_hardware::keyboard::Key;
 
@@ -12,6 +13,27 @@ pub const VARIABLES: [&str; 27] = [
     "Ans", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q",
     "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
 ];
+
+static SAVE_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Stores an app's data. When it can't be stored, `run` tells the user.
+#[shared("librecalc_save")]
+pub fn save(key: &[u8], value: &[u8]) {
+    saved(librecalc_abi::store_set(key, value));
+}
+
+/// Has `run` tell the user when `result` is an error, for data stored without `save`.
+#[shared("librecalc_saved")]
+pub fn saved(result: Result<(), librecalc_abi::Error>) {
+    if result.is_err() {
+        SAVE_FAILED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[shared("librecalc_save_failed")]
+pub(crate) fn save_failed() -> bool {
+    SAVE_FAILED.load(Ordering::Relaxed)
+}
 
 fn read(read: impl Fn(&mut [u8]) -> Result<u32, librecalc_abi::Error>) -> Option<String> {
     let mut buffer = vec![0; 256];
@@ -33,7 +55,7 @@ pub fn variable(name: &str) -> Option<String> {
 /// Stores `value` in the variable `name`, for every app.
 #[shared("librecalc_var_set")]
 pub fn set_variable(name: &str, value: &str) {
-    let _ = librecalc_abi::store_set(
+    save(
         alloc::format!("{PREFIX}{name}").as_bytes(),
         value.as_bytes(),
     );

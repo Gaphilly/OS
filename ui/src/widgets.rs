@@ -221,7 +221,13 @@ impl Ui {
     pub fn color_row(&mut self, label: &str, color: u16, value: &str) -> Response {
         let secondary = self.theme.secondary;
         self.item(|ui| {
-            ui.column().width(12).height(12).radius(6).background(color);
+            ui.row()
+                .width(20)
+                .height(20)
+                .align(Align::Center)
+                .show(|ui| {
+                    ui.column().width(16).height(16).radius(8).background(color);
+                });
             ui.text(label);
             ui.spacer();
             ui.text(value).color(secondary);
@@ -231,10 +237,11 @@ impl Ui {
 
     pub fn toggle(&mut self, label: &str, on: bool) -> Change<bool> {
         let Theme { track, accent, .. } = self.theme;
+        let left = self.animate(if on { 100 } else { 0 }, 150);
+        let color = if left >= 50 { accent } else { track };
         let response = self.item(|ui| {
             ui.text(label);
             ui.spacer();
-            let color = if on { accent } else { track };
             ui.row()
                 .width(34)
                 .height(20)
@@ -242,10 +249,10 @@ impl Ui {
                 .radius(10)
                 .background(color)
                 .show(|ui| {
-                    let left = ui.animate(if on { 100 } else { 0 }, 150);
                     ui.column().grow(left);
                     ui.column()
                         .width(16)
+                        .height(16)
                         .radius(8)
                         .background(crate::color::WHITE);
                     ui.column().grow(100 - left);
@@ -259,12 +266,13 @@ impl Ui {
         let response = self.item(|ui| {
             ui.text(label);
             ui.spacer();
+            let shown = ui.animate(value * 100 / max.max(1), 130);
             ui.row().width(120).height(20).align(Align::Center).show(|ui| {
                 ui.column()
                     .height(4)
                     .radius(2)
                     .background(accent)
-                    .grow(value);
+                    .grow(shown);
                 ui.column()
                     .width(12)
                     .height(12)
@@ -274,7 +282,7 @@ impl Ui {
                     .height(4)
                     .radius(2)
                     .background(track)
-                    .grow(max - value);
+                    .grow(100 - shown);
             });
         });
         let step = i16::from(response.focused && self.take(Key::Right))

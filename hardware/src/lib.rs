@@ -19,7 +19,10 @@ mod timer;
 mod usb;
 
 pub use backlight::Backlight;
-pub use battery::{battery_is_charging, battery_percentage, battery_voltage, initialize_battery};
+pub use battery::{
+    battery_is_charging, battery_is_full, battery_percentage, battery_voltage,
+    initialize_battery,
+};
 pub use console::Console;
 #[cfg(target_os = "none")]
 pub use crash::panic;
@@ -33,7 +36,7 @@ pub use keyboard::{KEYBOARD_COLUMNS, KEYBOARD_ROWS, initialize_keyboard, read_ke
 pub use led::Led;
 pub use mcu::{
     EPSILON_CPU_MHZ, FAST_CPU_MHZ, STOCK_CPU_MHZ, initialize_system, power_off, reset,
-    serial_number, standby, suspend,
+    screen_off, screen_on, serial_number, standby, suspend,
 };
 pub use mmio::*;
 pub use rtc::{get_time, initialize_rtc, set_time};

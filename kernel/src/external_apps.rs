@@ -66,6 +66,16 @@ pub fn find(address: u32) -> Option<&'static ExternalAppHeader> {
         .find(|app| app.address() == address)
 }
 
+/// A region's free bytes, none when it holds a firmware, and its whole length.
+pub fn usage(region: u32) -> Result<(u32, u32), Error> {
+    let region = regions().get(region as usize).ok_or(Error::EINVAL)?.clone();
+    let length = region.len() as u32;
+    if region.start == SLOT_B_START && slot_b_firmware().is_some() {
+        return Ok((0, length));
+    }
+    Ok((gaps(region).map(|gap| gap.len() as u32).sum(), length))
+}
+
 pub fn space(region: u32) -> Result<u32, Error> {
     let region = regions().get(region as usize).ok_or(Error::EINVAL)?.clone();
     Ok(gaps(region).map(|gap| gap.len() as u32).max().unwrap_or(0))
