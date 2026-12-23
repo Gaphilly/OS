@@ -14,7 +14,8 @@ import threading
 import time
 import unittest
 import zlib
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import lcnet
 import lcgateway
@@ -132,6 +133,25 @@ class Client:
 
 
 class BridgeTests(unittest.TestCase):
+    def test_usb_stop_releases_interface(self):
+        stop = threading.Event()
+        usb = SimpleNamespace(core=SimpleNamespace(USBError=OSError, USBTimeoutError=TimeoutError),
+                              util=Mock())
+        device = Mock()
+        device.is_kernel_driver_active.return_value = False
+
+        def read(*args, **kwargs):
+            stop.set()
+            raise TimeoutError()
+
+        device.read.side_effect = read
+        connected = Mock()
+        lcnet.serve_usb(usb, device, None, None, stop=stop, on_connected=connected)
+        usb.util.claim_interface.assert_called_once_with(device, 0)
+        connected.assert_called_once_with()
+        usb.util.dispose_resources.assert_called_once_with(device)
+        device.write.assert_not_called()
+
     def setUp(self):
         self.profile = tempfile.TemporaryDirectory()
         self.addCleanup(self.profile.cleanup)

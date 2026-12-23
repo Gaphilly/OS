@@ -44,7 +44,7 @@ This setup uses a small Python bridge and a fresh local headless Chromium instan
 The following example is for Debian/Ubuntu. Use your distribution's equivalent packages if needed.
 
 ```sh
-sudo apt install chromium libusb-1.0-0 python3 python3-venv
+sudo apt install chromium libusb-1.0-0 python3 python3-venv python3-tk
 python3 -m venv ~/.local/share/librecalc/lcnet-venv
 ~/.local/share/librecalc/lcnet-venv/bin/pip install -r tools/requirements-browser.txt
 ```
@@ -57,7 +57,7 @@ On macOS and Windows, install Python, Chromium or Google Chrome, and a libusb ba
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r tools/requirements-browser.txt
-python tools/lcnet.py
+python tools/lcnet_gui.py
 ```
 
 On Windows, run the equivalent from PowerShell:
@@ -65,10 +65,10 @@ On Windows, run the equivalent from PowerShell:
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r tools/requirements-browser.txt
-.\.venv\Scripts\python.exe tools/lcnet.py
+.\.venv\Scripts\python.exe tools/lcnet_gui.py
 ```
 
-The Windows USB interface needs a driver accessible to libusb. Chromium's executable is looked up on PATH and in common platform-specific installation directories. Supply `--chromium` with its full executable path if detection fails. The USB setup below describes the tested Linux configuration.
+The Windows USB interface needs a driver accessible to libusb. Chromium's executable is looked up on PATH and in common platform-specific installation directories. Select its executable in the desktop UI or supply `--chromium` with its full path on the command line if detection fails. The desktop UI uses Tkinter, included with standard Python installers for Windows and macOS. If necessary, install Tk support for your Python distribution (`python -m tkinter` checks the installation). The USB setup below describes the tested Linux configuration.
 
 ### 2. Allow USB access (Linux)
 
@@ -83,7 +83,15 @@ Unplug and reconnect the calculator after adding the rule. Use a USB data cable.
 
 ### 3. Start the bridge
 
-From the OS repository:
+From the OS repository, launch the desktop application:
+
+```sh
+~/.local/share/librecalc/lcnet-venv/bin/python tools/lcnet_gui.py
+```
+
+Chromium and the dedicated profile directory are detected automatically. **Start bridge** connects to the calculator when it is plugged in and displays its connection state. **Stop bridge** closes browser connections and releases the USB interface for the app flasher and other USB tools. The Activity panel shows connection diagnostics. You can select a different Chromium executable or profile folder, disable discovery to use a manual server, and copy the manual local server URL. Settings can be changed while the bridge is stopped. Closing the window stops the bridge.
+
+To run without the desktop UI, use the original command-line entry point:
 
 ```sh
 ~/.local/share/librecalc/lcnet-venv/bin/python tools/lcnet.py
@@ -101,7 +109,7 @@ If discovery is unavailable or the discovered gateway fails, Browser tries the s
 
 The Wi-Fi menu may show `Laptop` as the network name. The loopback address is a reserved endpoint understood by the bridge; it automatically discovers the real Chromium DevTools socket. Chromium uses a dedicated persistent LibreCalc profile by default, so site logins survive restarts and your personal browser sessions remain separate. Use **Private browsing** for an isolated temporary profile. The bridge never opens a public listening service. The `--profile` option chooses a different empty, dedicated profile directory.
 
-Stop the bridge with Ctrl+C when finished. Stop it before using other LibreCalc USB tools, since the bulk interface can only have one host-side client at a time.
+Click **Stop bridge** in the desktop app or press Ctrl+C in the command-line bridge when finished. Stop it before using the web app flasher or other LibreCalc USB tools, since the bulk interface can only have one host-side client at a time. Wait for the bridge to report that it has stopped, then reconnect the calculator in the other tool if needed. Run only one bridge instance at a time.
 
 ### Using a remote server from the USB bridge
 
@@ -236,6 +244,7 @@ Open **Performance** to inspect FPS, received and peak frame size, transfer rate
 | Image too large | Select Fast, Balanced or Sharp and reconnect |
 | USB repeatedly disconnects | Check the cable/port and whether the calculator is switching applications. The kernel resets the USB device when ownership of the bulk channel changes |
 | Device access denied | Verify the driver, libusb and udev rule, then reconnect. Stop other USB tools that have claimed the interface |
+| App flasher cannot claim USB interface | Click **Stop bridge** in the desktop UI (or stop the command-line bridge) and retry the flasher |
 
 ## Implementation and testing
 

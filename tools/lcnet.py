@@ -12,6 +12,7 @@ import socket
 import ssl
 import struct
 import os
+import threading
 import time
 import zlib
 
@@ -215,10 +216,13 @@ class Protocol:
             yield self.last_reply or self.reply(BAD_REQUEST)
 
 
-def serve_usb(usb, device, chromium, profile, advertise=True):
+def serve_usb(usb, device, chromium, profile, advertise=True, stop=None, on_connected=None):
+    stop = stop if stop is not None else threading.Event()
     network = Network(chromium, profile, advertise)
     protocol = Protocol(network)
     try:
+        if stop.is_set():
+            return
         try:
             if device.is_kernel_driver_active(0):
                 device.detach_kernel_driver(0)
@@ -229,20 +233,81 @@ def serve_usb(usb, device, chromium, profile, advertise=True):
         except usb.core.USBError:
             device.set_configuration()
         usb.util.claim_interface(device, 0)
-        LOG.info("calculator connected; open Browser on the calculator")
-        while True:
+        if on_connected is not None:
+            on_connected()
+        while not stop.is_set():
             try:
                 # Read one packet: a full 64-byte packet need not have a terminating short packet.
                 packet = device.read(0x81, PACKET, timeout=250)
             except usb.core.USBTimeoutError:
                 continue
+            if stop.is_set():
+                break
             for reply in protocol.feed(packet):
+                if stop.is_set():
+                    break
                 sent = device.write(0x01, reply, timeout=5000)
                 if sent != len(reply):
                     raise OSError("incomplete USB reply")
     finally:
-        network.close()
-        usb.util.dispose_resources(device)
+        try:
+            usb.util.dispose_resources(device)
+        finally:
+            network.close()
+
+
+def run_usb(chromium, profile=None, advertise=True, stop=None, on_status=None):
+    """Run the physical USB bridge until stopped, shared by the CLI and desktop UI."""
+    import usb.core
+    import usb.util
+
+    stop = stop if stop is not None else threading.Event()
+    previous = None
+
+    def report(state, detail):
+        nonlocal previous
+        if (state, detail) == previous:
+            return
+        previous = (state, detail)
+        LOG.info("%s", detail)
+        if on_status is not None:
+            on_status(state, detail)
+
+    if chromium and advertise:
+        LOG.info("Automatic browser server: ws://%s:%d/", CHROME_HOST, CHROME_PORT)
+    else:
+        LOG.info("Automatic browser discovery disabled; configure a manual server on the calculator")
+    report("waiting", "Waiting for LibreCalc USB device %04x:%04x" % (VID, PID))
+    while not stop.is_set():
+        device = usb.core.find(idVendor=VID, idProduct=PID)
+        if device is None:
+            report("waiting", "Waiting for LibreCalc USB device %04x:%04x" % (VID, PID))
+            stop.wait(0.5)
+            continue
+        try:
+            # DFU shares the device ID. Claim only the vendor bulk interface.
+            interface = device.get_active_configuration()[(0, 0)]
+            endpoints = {endpoint.bEndpointAddress for endpoint in interface
+                         if usb.util.endpoint_type(endpoint.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK}
+            if interface.bInterfaceClass != 0xff or not {0x01, 0x81}.issubset(endpoints):
+                report("waiting", "Calculator is in DFU mode; boot LibreCalc to use the bridge")
+            else:
+                attached, device = device, None  # serve_usb owns the device from here.
+                serve_usb(usb, attached, chromium, profile, advertise, stop,
+                          lambda: report("connected", "Calculator connected; open Browser on the calculator"))
+        except (usb.core.USBError, OSError) as error:
+            if stop.is_set():
+                break
+            if getattr(error, "errno", None) == errno.EACCES or getattr(error, "backend_error_code", None) == -3:
+                report("blocked", "USB access denied; check the libusb driver or USB permissions")
+            elif getattr(error, "errno", None) == errno.EBUSY or getattr(error, "backend_error_code", None) == -6:
+                report("blocked", "USB interface busy; close the app flasher or other USB tools")
+            else:
+                report("waiting", f"Calculator disconnected or USB reset: {error}")
+        finally:
+            if device is not None:
+                usb.util.dispose_resources(device)
+        stop.wait(0.5)
 
 
 def serve_emulator(host, port, chromium, profile, advertise=True):
@@ -331,34 +396,8 @@ def main():
         import usb.util
     except ImportError:
         parser.error("PyUSB is required (python3 -m pip install pyusb)")
-    if args.chromium and not args.no_discovery:
-        LOG.info("Automatic browser server: ws://%s:%d/", CHROME_HOST, CHROME_PORT)
-    else:
-        LOG.info("Automatic browser discovery disabled; configure a manual server on the calculator")
-    LOG.info("waiting for LibreCalc USB device %04x:%04x", VID, PID)
     try:
-        while True:
-            device = usb.core.find(idVendor=VID, idProduct=PID)
-            if device is None:
-                time.sleep(0.5)
-                continue
-            try:
-                # The bootloader advertises the same VID/PID. Only claim the
-                # application interface when both vendor bulk endpoints exist.
-                interface = device.get_active_configuration()[(0, 0)]
-                endpoints = {endpoint.bEndpointAddress for endpoint in interface
-                             if usb.util.endpoint_type(endpoint.bmAttributes) == usb.util.ENDPOINT_TYPE_BULK}
-                if interface.bInterfaceClass != 0xff or not {0x01, 0x81}.issubset(endpoints):
-                    usb.util.dispose_resources(device)
-                    time.sleep(0.5)
-                    continue
-                serve_usb(usb, device, args.chromium, args.profile, not args.no_discovery)
-            except (usb.core.USBError, OSError) as error:
-                if getattr(error, "errno", None) == errno.EACCES:
-                    LOG.error("USB access denied; check the 0483:a291 udev rule and reconnect the calculator")
-                else:
-                    LOG.info("calculator disconnected or USB reset: %s", error)
-                time.sleep(0.5)
+        run_usb(args.chromium, args.profile, not args.no_discovery)
     except KeyboardInterrupt:
         LOG.info("bridge stopped")
     except usb.core.NoBackendError:

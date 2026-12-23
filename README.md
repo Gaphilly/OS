@@ -54,6 +54,7 @@ the LED turns blue and the STM32 ROM DFU bootloader starts. Flash
 LibreCalc's Browser displays Chromium-rendered web pages. Connect a laptop directly over USB
 or use an ESP32-S3 Wi-Fi adapter with a reachable Chromium server. The USB bridge can render
 pages locally with installed Chromium and has shown noticeably lower latency in practical use.
+A cross-platform desktop UI provides start/stop controls and connection diagnostics.
 
 See the [browser guide](docs/browser.md) for both installation methods, server setup, controls,
 image quality settings and troubleshooting.
