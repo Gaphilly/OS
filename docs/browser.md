@@ -15,6 +15,15 @@ The local USB setup has shown noticeably lower latency in practical use because 
 
 Both adapters speak the same [LCNT protocol](../tools/esp32-net/README.md#protocol), so the calculator's Browser app can use either one.
 
+| Feature | LibreCalc gateway (USB or Wi-Fi) | Standard Browserless (USB or Wi-Fi) |
+|---|---|---|
+| Four tabs, mobile/desktop, zoom, bookmarks, history, performance statistics | Yes | Yes |
+| JPEG and lossless images | JPEG or RGB565 tiles | Full JPEG or PNG frames |
+| Adaptive image quality | Motion-aware JPEG and lossless deltas | Basic JPEG adaptation |
+| Supersampling | Gateway downsampling | Standard CDP scaling |
+| Persistent and private profiles | Dedicated LibreCalc profiles | Session lifecycle managed by the server |
+| Automatic server configuration | USB bridge only | Manual URL |
+
 ## Install or update LibreCalc
 
 The firmware must contain the Browser app. To build this version from source, follow the [project build instructions](../README.md#build). If the LibreCalc bootloader is already installed, enter its DFU menu and use the external firmware image:
@@ -42,6 +51,25 @@ python3 -m venv ~/.local/share/librecalc/lcnet-venv
 
 The bridge requires Python 3, PyUSB, Pillow, websockets, a libusb backend and a Chromium or Google Chrome installation. Linux has been tested. Other platforms require the appropriate libusb driver for the calculator; Windows and macOS have not been tested in this setup.
 
+On macOS and Windows, install Python, Chromium or Google Chrome, and a libusb backend usable by PyUSB. Create the environment from the repository using these commands:
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r tools/requirements-browser.txt
+python tools/lcnet.py
+```
+
+On Windows, run the equivalent from PowerShell:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r tools/requirements-browser.txt
+.\.venv\Scripts\python.exe tools/lcnet.py
+```
+
+The Windows USB interface needs a driver accessible to libusb. Chromium's executable is looked up on PATH and in common platform-specific installation directories. Supply `--chromium` with its full executable path if detection fails. The USB setup below describes the tested Linux configuration.
+
 ### 2. Allow USB access (Linux)
 
 If you already have a udev rule with user access to `0483:a291`, skip this step. Otherwise, add one:
@@ -62,6 +90,8 @@ From the OS repository:
 ```
 
 If Chromium is installed under a different name or location, supply `--chromium /path/to/chromium`. Use `--verbose` to see additional connection diagnostics. The bridge waits for the calculator, ignores its DFU interface, and reconnects automatically if the USB device is unplugged or the active application changes.
+
+Run `python tools/lcnet.py --help` with the virtual environment activated to see all options. Use `--no-discovery` to disable server advertising and `--profile PATH` to select a dedicated Chromium profile. Without Chromium, the bridge can still relay connections to a manually configured remote server.
 
 ### 4. Open Browser
 
@@ -109,7 +139,6 @@ On the calculator, use `ws://192.168.1.100:9223/librecalc?token=YOUR_TOKEN` as t
 
 #### Alternative: standard Browserless
 
-
 The ESP32 provides networking but does not render websites itself. It needs a reachable Browserless server that can create Chromium sessions. You can use an existing compatible service or self-host the [open-source Browserless image](https://docs.browserless.io/enterprise/open-source).
 
 For a self-hosted instance, install Docker on a machine accessible from the ESP32's Wi-Fi network. For example, set `LAN_IP` to the server's actual LAN address (the address below is illustrative), generate a token and start a container:
@@ -141,7 +170,7 @@ Open **Server → Manual server** and enter your actual Browserless WebSocket UR
 ws://192.168.1.100:3000/chromium?token=YOUR_TOKEN
 ```
 
-Replace the address and token with your own values. Leave **User** and **Password** empty for token-based Browserless authentication. These two fields are available for servers or reverse proxies that require HTTP Basic authentication. Save the settings and select **Connect**. Browser starts by opening Google.
+Replace the address and token with your own values. Leave **User** and **Password** empty for token-based Browserless authentication. These two fields are available for servers or reverse proxies that require HTTP Basic authentication. Save the settings and select **Connect**. Browser starts by opening Google on a fresh installation, or the last saved page in an existing normal session.
 
 For an already-hosted Browserless service, use its provided CDP WebSocket endpoint and authentication token. See the [Browserless connection format](https://docs.browserless.io/overview/getting-started/connect-puppeteer) and [launch options](https://docs.browserless.io/baas/launch-options).
 
@@ -159,9 +188,9 @@ For an already-hosted Browserless service, use its provided CDP WebSocket endpoi
 | Toolbox | Open the Browser menu |
 | Home | Leave the app |
 
-Use the calculator's normal text input keys and Alpha modifier to type into web forms. In the Toolbox menu, **Address** accepts a full URL, a domain or a search query. **Forward** and **Reload** control navigation; **Wi-Fi**, **Server** and **Image quality** configure the connection and display. Links requesting a new tab open a separate tab when fewer than four tabs are open. Use **Tabs** to switch between them, create a tab or close one. Only the active tab streams images.
+Use the calculator's normal text input keys and Alpha modifier to type into web forms. In the Toolbox menu, **Address** accepts a full URL, a domain or a search query. **Forward** and **Reload** control navigation; **Wi-Fi**, **Server** and **Image quality** configure the connection and display. Links requesting a new tab open a separate tab when fewer than four tabs are open. Use **Tabs** to switch between them, create a tab or close one. Only the active tab streams images. Tabs exist for the current browser connection, and pages can be reopened from history or bookmarks after disconnecting.
 
-The display shows a 320 × 216 pixel viewport beneath the status bar. Zoom changes how many CSS pixels fit into that area (320, 480, 640, 960 or 1280 pixels wide). Mobile pages are the default; **Mobile/Desktop** switches the layout and user agent, and **Supersampling** switches between 1× and 2× rendering. With 2× enabled, a 640 × 432 image is reduced to the physical display size by the gateway. Standard Chromium streaming uses its own scaling.
+The display shows a 320 × 216 pixel viewport beneath the status bar. Zoom changes how many CSS pixels fit into that area (320, 480, 640, 960 or 1280 pixels wide). Mobile pages are the default; **Mobile/Desktop** switches the layout and user agent, and **Supersampling** switches between 1× and 2× rendering (2× by default). With 2× enabled, a 640 × 432 image is reduced to the physical display size by the gateway. Standard Chromium streaming uses its own scaling.
 
 ## Image quality
 
@@ -179,11 +208,15 @@ Lossless mode preserves the rendered image within the LCD's RGB565 colour precis
 
 With the enhanced gateway, Auto uses JPEG 60 for substantial motion, sends only changed lossless tiles when changes are small, and refreshes to lossless RGB565 after 250 ms of inactivity. Lossless mode always uses acknowledged tiles. Standard Browserless supports the original JPEG/PNG modes and a basic Auto mode that settles to Sharp JPEG, avoiding excessively large PNGs. Direct Browserless sessions do not use the gateway's persistent profile or delta protocol.
 
+Lossless can also be faster than Fast on text-heavy pages or during small updates. The gateway sends only the affected rectangles, and the calculator decodes RGB565 tiles without JPEG decoding. Compare the modes on your websites using the performance overlay. Existing image quality preferences are retained when updating firmware.
+
 ## Bookmarks, history and privacy
 
 Use **Bookmarks → Bookmark page** to save the current page, then select a saved bookmark to open, rename or delete it. **History** holds up to 128 recent visits, and **Bookmarks** holds up to 64 entries. Both are stored on the calculator; URLs exceeding 400 UTF-8 bytes are skipped rather than truncated. Private sessions do not add history entries; explicit bookmarks are still saved. Normal sessions reopen the last saved history URL.
 
-Use **Private browsing** to start a fresh temporary Chromium profile. **Clear browsing data** asks for confirmation, clears calculator history, and resets the gateway's dedicated profile. Direct Browserless attempts to clear the current session's browser cookies and cache; its session persistence is controlled by the server.
+Use **Private browsing** to start a fresh temporary Chromium profile, deleted when the gateway session closes. Normal mode stores cookies, logins and site data in a dedicated directory on the rendering computer. The default is `$XDG_DATA_HOME/librecalc/chromium` (or `~/.local/share/librecalc/chromium`) on Linux, `~/Library/Application Support/LibreCalc/chromium` on macOS, and `%LOCALAPPDATA%/LibreCalc/chromium` on Windows. Keep this directory separate from your everyday Chromium profile.
+
+**Clear browsing data** asks for confirmation and clears calculator history. While connected in normal mode to the gateway, it also resets the dedicated profile on the server. In private mode it closes the temporary session. Direct Browserless attempts to clear the current session's browser cookies and cache; its session persistence is controlled by the server. Bookmarks remain available.
 
 ## Performance overlay
 
@@ -196,6 +229,8 @@ Open **Performance** to inspect FPS, received and peak frame size, transfer rate
 | Plug in the Wi-Fi adapter | Verify the USB cable and adapter or laptop bridge; the message also applies to the laptop setup |
 | Not connected to Wi-Fi | ESP32: scan and join a network. Laptop: start the bridge and check that it sees the calculator |
 | Couldn't reach the server | Check the server URL, port, LAN address, firewall, or Chromium installation. The local bridge URL is `ws://127.0.0.1:9222/` |
+| Automatic server discovery fails | Update the bridge and firmware, check Chromium and the Python dependencies, and configure a fallback using **Server → Manual server** |
+| Local Chromium will not start | Stop other LibreCalc gateways sharing the dedicated profile or use a separate `--profile` directory |
 | Server refused the login | Check the Browserless token in the URL or Basic authentication credentials |
 | The server isn't Chromium | Confirm you entered a CDP WebSocket endpoint, including `/chromium` for a current Browserless instance |
 | Image too large | Select Fast, Balanced or Sharp and reconnect |
@@ -214,8 +249,7 @@ make test
 python3 tools/test_browser_emulator.py --interactive
 ```
 
-The calculator's browser tests cover PNG filters, WebSocket message fragmentation, bounded tile decoding, pointer compositing and history encoding. The emulator smoke test seeds an isolated flash fixture, serves a local test page and checks the actual LCD output over USB/IP. Its interactive mode exercises mouse input, typing, a new tab, scrolling and switching back. The original laptop USB bridge was tested on a real N0120 under Linux. The enhanced gateway and standard CDP fallback are tested with real Chromium and the N0120 emulator. The ESP32 adapter firmware remains available; the enhanced protocol travels over its existing LCNT TCP/TLS socket operations. Physical ESP32 verification of the new features remains pending.
-
+The calculator's browser tests cover PNG filters, WebSocket message fragmentation, discovery address validation, bounded tile decoding, pointer compositing and history encoding. The emulator smoke test seeds an isolated flash fixture, serves a local test page and checks the actual LCD output over USB/IP. Its interactive mode exercises mouse input, typing, a new tab, scrolling and switching back. The USB bridge and enhanced browser have been used on a real N0120 under Linux. The enhanced gateway and standard CDP fallback are tested with real Chromium and the N0120 emulator. The ESP32 adapter firmware remains available; the enhanced protocol travels over its existing LCNT TCP/TLS socket operations. Physical ESP32 verification of the new features remains pending.
 
 ### Headless USB/IP testing
 
@@ -233,7 +267,7 @@ Run these serially. The menu test captures the bookmarks and history screens and
 
 The USB LCNT transport and WebSocket framing are unchanged. The optional LCNT command `0x06` (zero handle, empty request) returns an advertised browser WebSocket URL as UTF-8 when supported by the adapter. Older adapters can reject the command; the calculator then uses its saved manual server. The gateway intercepts a small set of CDP-style methods under `LibreCalc`, and passes ordinary CDP methods through to Chromium. A capability request (`LibreCalc.getCapabilities`) enables the feature only when the server reports version 1; ordinary Chromium rejects the method and the firmware uses standard screencasts.
 
-`LibreCalc.openSession` selects the persistent or private profile. `LibreCalc.configureStream` selects the active CDP session, quality, supersampling and frame epoch. `LibreCalc.pauseStream` stops the stream while opening a calculator menu. `LibreCalc.requestKeyframe` recovers when the current image is invalid, and `LibreCalc.ackFrame` acknowledges a decoded frame using its epoch and sequence.
+`LibreCalc.openSession` selects the persistent or private profile. `LibreCalc.configureStream` selects the active CDP session, quality, supersampling and frame epoch. `LibreCalc.pauseStream` stops the stream while opening a calculator menu. `LibreCalc.requestKeyframe` recovers when the current image is invalid, and `LibreCalc.ackFrame` acknowledges a decoded frame using its epoch and sequence. `LibreCalc.clearProfile` ends the session and clears its persistent profile when used in normal mode.
 
 The gateway sends one binary WebSocket message per enhanced frame, with all integers little-endian:
 
