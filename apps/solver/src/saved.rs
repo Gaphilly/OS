@@ -29,5 +29,5 @@ pub fn save(key: &[u8], choice: u8, texts: &[&str]) {
         out.extend_from_slice(&(text.len() as u16).to_le_bytes());
         out.extend_from_slice(text);
     }
-    let _ = librecalc_abi::store_set(key, &out);
+    graphite_ui::shared::save(key, &out);
 }

@@ -87,6 +87,6 @@ impl Inputs {
         for text in [&self.a, &self.b, &self.p] {
             put(&mut out, text);
         }
-        let _ = librecalc_abi::store_set(KEY, &out);
+        graphite_ui::shared::save(KEY, &out);
     }
 }

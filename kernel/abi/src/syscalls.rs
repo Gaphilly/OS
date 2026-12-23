@@ -12,7 +12,7 @@ macro_rules! syscall_definitions {
                 copy(env!("CARGO_PKG_VERSION"), buffer)
             }
             0x01 => fn abi_version(buffer: &mut [u8]) -> &str {
-                copy("2.2.0", buffer)
+                copy("2.3.0", buffer)
             }
             0x02 => fn reset() -> () {
                 n0120_hardware::reset()
@@ -77,6 +77,16 @@ macro_rules! syscall_definitions {
                     return Err(Error::EACCES);
                 }
                 Ok(crate::external_apps::erase_next())
+            }
+            /// A region's free bytes in the high half, its whole length in the low half. The free
+            /// bytes may be in several runs: `external_app_space` is the largest app that fits.
+            0x1F => fn external_app_usage(region: u32) -> u64 {
+                let (free, total) = crate::external_apps::usage(region)?;
+                Ok(u64::from(free) << 32 | u64::from(total))
+            }
+            /// 1 when a running or paused process runs the app at `address`, otherwise 0.
+            0x24 => fn app_in_use(address: u32) -> u32 {
+                Ok(crate::process::uses(address).into())
             }
             0x13 => fn pid() -> u32 {
                 Ok(owner)
@@ -165,7 +175,7 @@ macro_rules! syscall_definitions {
                 crate::storage::get(key)
             }
             /// Keys are 1 to 64 bytes and values up to 32 KiB; every app sees every key.
-            /// `ENOSPC` when the store is full.
+            /// `ENOSPC` when the store is full or already holds `STORE_KEYS` keys.
             0x81 => fn store_set(key: &[u8], value: &[u8]) -> () {
                 crate::storage::set(key, value)?;
                 if key == librecalc_abi::setting::BRIGHTNESS {
@@ -174,11 +184,21 @@ macro_rules! syscall_definitions {
                 Ok(())
             }
             0x82 => fn store_del(key: &[u8]) -> () {
-                crate::storage::del(key)
+                crate::storage::del(key)?;
+                if key == librecalc_abi::setting::BRIGHTNESS {
+                    crate::keyboard::set_brightness(0);
+                }
+                Ok(())
             }
             /// The `index`th key that starts with `prefix`, in place like `store_get`.
             0x83 => fn store_keys(prefix: &[u8], index: u32) -> &'static [u8] {
                 crate::storage::keys(prefix, index)
+            }
+            /// The bytes the live records (their header, key and value) take in the high half, and
+            /// the room for them in one half of the store in the low half.
+            0x84 => fn store_stats() -> u64 {
+                let (used, capacity) = crate::storage::stats();
+                Ok(u64::from(used) << 32 | u64::from(capacity))
             }
             /// Copies the clipboard's text into `buffer` and returns its whole length, which may
             /// be larger than `buffer`. The clipboard lasts until the calculator restarts.

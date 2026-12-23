@@ -14,6 +14,8 @@ pub mod setting;
 pub const USB_PACKET_SIZE: usize = 64;
 pub const USB_BLOCK_SIZE: usize = 2048;
 pub const CLIPBOARD_SIZE: usize = 1024;
+pub const STORE_KEYS: usize = 256;
+pub const PYTHON_QUOTA: usize = 96 * 1024;
 
 crate::syscall_definitions!(app_calls);
 

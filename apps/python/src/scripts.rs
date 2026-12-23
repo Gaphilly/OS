@@ -3,7 +3,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use librecalc_abi::Error;
+use librecalc_abi::{Error, PYTHON_QUOTA};
 
 const PREFIX: &str = "python/";
 const EXTENSION: &str = ".py";
@@ -11,8 +11,6 @@ const EXTENSION: &str = ".py";
 pub const MAX_NAME: usize = 40;
 // The store's limit for one value.
 pub const MAX_SIZE: usize = 32 * 1024;
-// Python's share of the store, counting the scripts' text only.
-const QUOTA: usize = 96 * 1024;
 pub const TEMPLATE: &str = "from math import *\n";
 
 fn read(file: &str) -> Option<&'static [u8]> {
@@ -47,7 +45,7 @@ fn write(file: &str, source: &str, replaced: &str) -> Result<(), Error> {
         .filter(|other| *other != replaced)
         .filter_map(|other| size(other))
         .sum();
-    if others + source.len() > QUOTA {
+    if others + source.len() > PYTHON_QUOTA {
         return Err(Error::ENOSPC);
     }
     librecalc_abi::store_set(format!("{PREFIX}{file}").as_bytes(), source.as_bytes())

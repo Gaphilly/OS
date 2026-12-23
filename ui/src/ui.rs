@@ -201,8 +201,18 @@ pub struct Ui {
     exit: Option<u32>,
     entrance: Option<i16>,
     failed: Option<(u32, Error)>,
+    unsaved: Unsaved,
     pub(crate) math_input: Option<crate::widgets::MathInput>,
     pub(crate) math_seen: bool,
+}
+
+/// The warning that an app's data couldn't be stored, shown once until the app closes.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Unsaved {
+    #[default]
+    No,
+    Shown,
+    Dismissed,
 }
 
 pub struct Response {
@@ -313,9 +323,18 @@ pub fn run(mut app: impl FnMut(&mut Ui)) -> u32 {
             ui.math_input = Some(input);
         }
         let background = ui.theme.background;
+        let warning = ui.unsaved == Unsaved::Shown;
         ui.column().background(background).show(|ui| {
-            app(ui);
             let s = Lang::current();
+            // The app would take the warning's keys.
+            if warning {
+                let (title, why) = (s.t("ui.not_saved"), s.t("ui.not_saved_why"));
+                if ui.dialog(title, why, &["OK"]).0.is_some() {
+                    ui.unsaved = Unsaved::Dismissed;
+                }
+                return;
+            }
+            app(ui);
             let Some((failed, error)) = ui.failed else {
                 return;
             };
@@ -333,7 +352,11 @@ pub fn run(mut app: impl FnMut(&mut Ui)) -> u32 {
         if !ui.math_seen && ui.behind.is_none() {
             ui.math_input = None;
         }
-        if let Some(code) = ui.exit {
+        if ui.unsaved == Unsaved::No && crate::shared::save_failed() {
+            ui.unsaved = Unsaved::Shown;
+        }
+        let warn = ui.unsaved == Unsaved::Shown;
+        if let Some(code) = ui.exit.filter(|_| !warn) {
             return code;
         }
         let overlays: Vec<usize> = (0..ui.elements.len())
@@ -441,9 +464,13 @@ pub fn run(mut app: impl FnMut(&mut Ui)) -> u32 {
         let targets = &ui.targets[range.clone()];
         let focus = range.start + navigate(focus.saturating_sub(range.start), targets, ui.keys);
         if Key::Home.is_pressed(ui.keys) && librecalc_abi::pid() != Ok(1) {
-            let _ = librecalc_abi::exit(0);
+            if warn && !warning {
+                ui.exit = Some(0);
+            } else {
+                let _ = librecalc_abi::exit(0);
+            }
         }
-        if keys != 0 || focus != ui.focus {
+        if keys != 0 || focus != ui.focus || warn != warning {
             (ui.focus, ui.keys) = (focus, 0);
             continue;
         }
@@ -700,6 +727,8 @@ impl Ui {
 
     pub fn set_focus(&mut self, focus: usize) {
         (self.focus, self.motion) = (focus, 0);
+        // A dialog that just closed gives this focus back, not the one from before it.
+        self.behind = self.behind.map(|_| focus);
         self.math_input = None;
         self.scrolls.clear();
         self.motions.clear();

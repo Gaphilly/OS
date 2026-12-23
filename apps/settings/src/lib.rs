@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![no_std]
 
+mod storage;
+
 use librecalc_i18n::Lang;
 use n0120_hardware::keyboard::Key;
 
@@ -27,6 +29,10 @@ enum Page {
     Time,
     About,
     Contributors,
+    Storage,
+    StorageFiles,
+    StorageFile,
+    StorageSlot(u32),
 }
 
 fn get_precision() -> u32 {
@@ -40,7 +46,7 @@ fn choice(ui: &mut Ui, key: &[u8], title: &str, options: &[&str]) {
         .list_row(Icon::CircleDashed, title, options[index])
         .clicked
     {
-        let _ = librecalc_abi::set_setting(key, ((index + 1) % options.len()) as u32);
+        set(key, ((index + 1) % options.len()) as u32);
     }
 }
 
@@ -59,8 +65,27 @@ fn auto_off(ui: &mut Ui, title: &str, never: &str) {
     };
     if ui.list_row(Icon::CircleDashed, title, &shown).clicked {
         let next = AUTO_OFF[(index + 1) % AUTO_OFF.len()];
-        let _ = librecalc_abi::set_setting(setting::AUTO_OFF, next);
+        set(setting::AUTO_OFF, next);
     }
+}
+
+fn info(ui: &mut Ui, label: &str, value: &str) {
+    let (surface, accent) = (ui.theme.surface, ui.theme.accent);
+    ui.row()
+        .focusable()
+        .height(29)
+        .background(surface)
+        .radius(8)
+        .padding(10, 6)
+        .align(Align::Center)
+        .show(|ui| {
+            ui.text(label).font(Font::BodyStrong).grow(1);
+            ui.text(value).font(Font::Body).color(accent);
+        });
+}
+
+fn set(key: &[u8], value: u32) {
+    graphite_ui::shared::saved(librecalc_abi::set_setting(key, value));
 }
 
 struct Contributor {
@@ -96,8 +121,13 @@ const CONTRIBUTORS: &[Contributor] = &[
 fn depth(page: Page) -> u8 {
     match page {
         Page::Main => 0,
-        Page::Math | Page::Display | Page::System | Page::About => 1,
-        Page::Precision | Page::Time | Page::Contributors => 2,
+        Page::Math | Page::Display | Page::System | Page::About | Page::Storage => 1,
+        Page::Precision
+        | Page::Time
+        | Page::Contributors
+        | Page::StorageFiles
+        | Page::StorageSlot(_) => 2,
+        Page::StorageFile => 3,
     }
 }
 
@@ -105,10 +135,15 @@ fn main() -> u32 {
     let mut page = Page::Main;
     let mut precision_input = get_precision().to_string();
     let mut precision_error = false;
+    let mut storage = storage::Storage::default();
+    let mut shown = page;
 
     graphite_ui::run(|ui| {
         let s = Lang::current();
-        let before = page;
+
+        if storage.dialog(ui, s, &mut page) {
+            return;
+        }
 
         if page == Page::Main && ui.take(Key::Back) {
             let _ = librecalc_abi::exit(0);
@@ -119,6 +154,8 @@ fn main() -> u32 {
                 Page::Contributors => Page::About,
                 Page::Precision => Page::Math,
                 Page::Time => Page::System,
+                Page::StorageFiles | Page::StorageSlot(_) => Page::Storage,
+                Page::StorageFile => Page::StorageFiles,
                 _ => Page::Main,
             };
             precision_error = false;
@@ -133,6 +170,10 @@ fn main() -> u32 {
             Page::Time => s.t("settings.set_time"),
             Page::About => s.t("settings.about"),
             Page::Contributors => s.t("settings.contributors"),
+            Page::Storage => s.t("settings.storage"),
+            Page::StorageFiles => &storage.files_title(s),
+            Page::StorageFile => &storage.title(),
+            Page::StorageSlot(slot) => storage::slot_name(s, slot),
         };
         ui.status_bar(title);
 
@@ -156,7 +197,7 @@ fn main() -> u32 {
                     }
 
                     if ui
-                        .list_row(Icon::CircleDashed, s.t("settings.display"), "3")
+                        .list_row(Icon::CircleDashed, s.t("settings.display"), "4")
                         .clicked
                     {
                         page = Page::Display;
@@ -170,6 +211,13 @@ fn main() -> u32 {
                     }
 
                     if ui
+                        .list_row(Icon::CircleDashed, s.t("settings.storage"), "")
+                        .clicked
+                    {
+                        page = Page::Storage;
+                    }
+
+                    if ui
                         .list_row(Icon::CircleDashed, s.t("settings.about"), "LibreCalc")
                         .clicked
                     {
@@ -180,6 +228,11 @@ fn main() -> u32 {
                         let _ = librecalc_abi::power_off();
                     }
                 }
+
+                Page::Storage => storage.main(ui, s, &mut page),
+                Page::StorageFiles => storage.files(ui, &mut page),
+                Page::StorageFile => storage.file(ui, s),
+                Page::StorageSlot(slot) => storage::slot(ui, s, slot, &mut page),
 
                 Page::Math => {
                     choice(
@@ -241,7 +294,7 @@ fn main() -> u32 {
                     let light = librecalc_abi::setting(setting::THEME) == Ok(1);
                     ui.toggle(s.t("settings.light_theme"), light)
                         .on_change(|light| {
-                            let _ = librecalc_abi::set_setting(setting::THEME, light.into());
+                            set(setting::THEME, light.into());
                         });
 
                     let accents = s.list("settings.accents");
@@ -255,10 +308,7 @@ fn main() -> u32 {
                         )
                         .clicked
                     {
-                        let _ = librecalc_abi::set_setting(
-                            setting::ACCENT,
-                            ((accent_index + 1) % accents.len()) as u32,
-                        );
+                        set(setting::ACCENT, ((accent_index + 1) % accents.len()) as u32);
                     }
 
                     let raw = setting(setting::BRIGHTNESS).unwrap_or(8);
@@ -266,7 +316,7 @@ fn main() -> u32 {
                     ui.slider(s.t("settings.brightness"), bright, 15)
                         .on_change(|new_val| {
                             let clamped = new_val.clamp(1, 15) as u32;
-                            let _ = librecalc_abi::set_setting(setting::BRIGHTNESS, clamped);
+                            set(setting::BRIGHTNESS, clamped);
                         });
 
                     choice(
@@ -291,7 +341,7 @@ fn main() -> u32 {
                         .clicked
                     {
                         let next = (s as u32 + 1) % Lang::ALL.len() as u32;
-                        let _ = librecalc_abi::set_setting(setting::LANGUAGE, next);
+                        set(setting::LANGUAGE, next);
                     }
 
                     let raw_time = librecalc_abi::get_time().unwrap_or(0);
@@ -335,8 +385,7 @@ fn main() -> u32 {
                             .filter(|value| (1..=14).contains(value))
                         {
                             Some(valid) => {
-                                let _ =
-                                    librecalc_abi::set_setting(setting::PRECISION, valid as u32);
+                                set(setting::PRECISION, valid as u32);
                                 page = Page::Math;
                             }
                             None => {
@@ -382,7 +431,9 @@ fn main() -> u32 {
                             for (label, hours, minutes) in buttons {
                                 ui.column().grow(1).show(|ui| {
                                     if ui.button(label).clicked {
-                                        let _ = librecalc_abi::set_time(hours, minutes, 0);
+                                        graphite_ui::shared::saved(librecalc_abi::set_time(
+                                            hours, minutes, 0,
+                                        ));
                                     }
                                 });
                             }
@@ -432,15 +483,7 @@ fn main() -> u32 {
                     ];
 
                     for (k, v) in rows {
-                        ui.row()
-                            .background(surface)
-                            .radius(8)
-                            .padding(10, 6)
-                            .align(Align::Center)
-                            .show(|ui| {
-                                ui.text(k).font(Font::BodyStrong).grow(1);
-                                ui.text(v).font(Font::Body).color(accent);
-                            });
+                        info(ui, k, v);
                     }
 
                     if ui.button(s.t("settings.back")).clicked {
@@ -472,8 +515,9 @@ fn main() -> u32 {
                 }
             });
         // Each page opens at its first item, sliding in from the side it comes from.
-        if page != before {
-            ui.transition(depth(page) > depth(before));
+        if page != shown {
+            ui.transition(depth(page) > depth(shown));
+            shown = page;
         }
     })
 }
