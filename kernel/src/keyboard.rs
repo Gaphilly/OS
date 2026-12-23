@@ -109,9 +109,57 @@ fn sleepy() -> bool {
         && !crate::usb::computer()
 }
 
+fn wait_onoff_released() {
+    while Key::OnOff.is_pressed(n0120_hardware::read_keyboard()) {}
+    let end = micros() + 20_000;
+    while micros() < end {}
+}
+
+fn standby(level: u8) -> Backlight {
+    crate::power::suspend_led();
+    let backlight = n0120_hardware::standby(level);
+    crate::led::resume();
+    backlight
+}
+
+/// Screen off while the charger LED stays alive: the CPU keeps running so the LED can blink,
+/// turn solid when full, and go off when unplugged. Deep standby stops the timer and freezes it.
+fn charging_sleep(level: u8) -> Backlight {
+    wait_onoff_released();
+    n0120_hardware::screen_off();
+    loop {
+        crate::power::check_battery();
+        let keep_awake = crate::power::led_animation_active()
+        || crate::power::data_led_active()
+        || (crate::power::charging_led_enabled()
+                && n0120_hardware::usb_powered()
+                && (n0120_hardware::battery_is_charging() || n0120_hardware::battery_is_full()));
+        if !keep_awake {
+            // Unplugged (or indicator turned off): normal deep standby, LED already off.
+            return standby(level);
+        }
+        if Key::OnOff.is_pressed(n0120_hardware::read_keyboard()) {
+            wait_onoff_released();
+            return n0120_hardware::screen_on(level);
+        }
+        let end = micros() + 20_000;
+        while micros() < end {
+            if Key::OnOff.is_pressed(n0120_hardware::read_keyboard()) {
+                break;
+            }
+        }
+    }
+}
+
 fn sleep() {
     let level = cortex_m::interrupt::free(|cs| SCREEN.borrow(cs).borrow().as_ref().unwrap().level);
-    let backlight = n0120_hardware::standby(level);
+    let charging = n0120_hardware::battery_is_charging();
+    let full = n0120_hardware::battery_is_full();
+    let backlight = if crate::power::charging_led_enabled() && (charging || full) {
+        charging_sleep(level)
+    } else {
+        standby(level)
+    };
     cortex_m::interrupt::free(|cs| {
         SCREEN.borrow(cs).replace(Some(Screen {
             backlight,

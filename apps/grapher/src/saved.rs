@@ -36,7 +36,7 @@ pub fn save(saved: &Saved) {
     }
     put(&mut out, &saved.start);
     put(&mut out, &saved.step);
-    let _ = librecalc_abi::store_set(KEY, &out);
+    graphite_ui::shared::save(KEY, &out);
 }
 
 struct Reader<'a>(&'a [u8]);

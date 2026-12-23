@@ -17,7 +17,7 @@ pub fn save(series: &[Series; 3], models: &[Model; 3]) {
             out.extend_from_slice(&value.to_le_bytes());
         }
     }
-    let _ = librecalc_abi::store_set(KEY, &out);
+    graphite_ui::shared::save(KEY, &out);
 }
 
 pub fn load() -> Option<([Series; 3], [Model; 3])> {

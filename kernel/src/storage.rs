@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use core::cell::Cell;
 use cortex_m::interrupt::Mutex;
-use librecalc_abi::Error;
+use librecalc_abi::{Error, STORE_KEYS as MAX_KEYS};
 use n0120_hardware::{STORAGE_SIZE, STORAGE_START};
 
 use crate::flash::{self, BLOCK, program};
@@ -12,7 +12,6 @@ const HEADER: u32 = 8;
 const RECORD: u32 = 8;
 const MAX_KEY: usize = 64;
 pub const MAX_VALUE: usize = 32 * 1024;
-const MAX_KEYS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct Store {
@@ -80,6 +79,18 @@ pub fn keys(prefix: &[u8], index: u32) -> Result<&'static [u8], Error> {
             .nth(index as usize)
             .ok_or(Error::ENOENT)
     })
+}
+
+/// Bytes of the live records (their header, key and value), and the room for them in one half.
+pub fn stats() -> (u32, u32) {
+    with(|store| {
+        let used = store.records[..store.count]
+            .iter()
+            .map(|&at| parts(at).3 - at)
+            .sum();
+        Ok((used, HALF - HEADER))
+    })
+    .unwrap_or((0, HALF - HEADER))
 }
 
 /// Works on a copy, so that interrupts stay on between flash operations. The first call finds the

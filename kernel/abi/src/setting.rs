@@ -25,3 +25,5 @@ pub const TIME: &[u8] = b"settings/time";
 /// Minutes without a key press before the calculator goes to sleep: 0 = default 5,
 /// `u32::MAX` = never. It doesn't while USB powers it.
 pub const AUTO_OFF: &[u8] = b"settings/auto_off";
+/// 1 = LED green while charging (default), 0 = off.
+pub const CHARGING_LED: &[u8] = b"settings/charging_led";

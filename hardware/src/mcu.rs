@@ -389,6 +389,19 @@ pub fn power_off() -> ! {
     reset()
 }
 
+pub fn screen_off() {
+    Display::write_command(0x28); // Display off
+    Display::write_command(0x10); // Sleep in
+    unsafe { write_volatile((GPIOD + 0x18) as *mut u32, 1 << (BACKLIGHT_PIN + 16)) };
+}
+
+pub fn screen_on(level: u8) -> Backlight {
+    Display::write_command(0x11); // Sleep out
+    delay_us(120_000);
+    Display::write_command(0x29); // Display on
+    Backlight::new(level)
+}
+
 pub fn standby(level: u8) -> Backlight {
     let row = u32::from(KEYBOARD_ROWS[Key::OnOff as usize / 6]);
     let released = || {
@@ -396,9 +409,7 @@ pub fn standby(level: u8) -> Backlight {
         delay_us(20_000);
     };
     released();
-    Display::write_command(0x28); // Display off
-    Display::write_command(0x10); // Sleep in
-    unsafe { write_volatile((GPIOD + 0x18) as *mut u32, 1 << (BACKLIGHT_PIN + 16)) };
+    screen_off();
 
     // OnOff's column has a strong pull-up on both revisions; use the PA0 row's rising edge.
     let rcc = unsafe { &*stm32h725::RCC::ptr() };
@@ -420,10 +431,7 @@ pub fn standby(level: u8) -> Backlight {
     set_field(GPIOA, 0x0C, row * 2, 2, 0);
     set_field(GPIOA, 0x00, row * 2, 2, 1);
 
-    Display::write_command(0x11); // Sleep out
-    delay_us(120_000);
-    Display::write_command(0x29); // Display on
-    let backlight = Backlight::new(level);
+    let backlight = screen_on(level);
     released();
     backlight
 }
