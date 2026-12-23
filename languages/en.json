@@ -244,6 +244,7 @@
     ]
   },
   "clock": {
+    "title": "Clock & stopwatch",
     "clock": "Clock",
     "stopwatch": "Stopwatch",
     "running": "Running...",
@@ -798,7 +799,6 @@
   "apps": {
     "home": "Home",
     "calculation": "Calculation",
-    "clock": "Clock",
     "elements": "Elements",
     "redox": "Redox",
     "units": "Units",

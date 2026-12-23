@@ -95,7 +95,7 @@ def main():
             fixture(path/'external.bin', f'http://127.0.0.1:{server.server_port}/', host)
             port = available_port()
             snapshot = path/'lcd.png'
-            keys = '4 7 7 2 2 2 3 4'
+            keys = '4 7 7 2 2 2 3 3 4'
             if args.interactive:
                 keys += ' 7' * 12 + ' 4 42 7 52' + ' 7' * 6 + ' 12 2' + ' 7' * 3 + ' 16 2 2 2 4 7 4 7 4'
             elif args.menus:

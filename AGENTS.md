@@ -105,7 +105,7 @@ serves the calculator's USB device over TCP, and `tools/lcpy.py` speaks USB/IP t
 every second. Run the server in the background and stop it by its process id when done:
 
 ```sh
-N120_USBIP_KEYBOARD=revised N120_USBIP_SPEED=1 N120_USBIP_KEYS="4 7 7 3 3 3 3 3 4 7 7" N120_USBIP_SNAPSHOT=/tmp/lcd.png \
+N120_USBIP_KEYBOARD=revised N120_USBIP_SPEED=1 N120_USBIP_KEYS="4 7 7 2 2 3 3 4 7 7" N120_USBIP_SNAPSHOT=/tmp/lcd.png \
   timeout 300 $E --usbip-serve build/librecalc.dfu /tmp/ext.bin 3240 &
 echo $! > /tmp/usbip.pid
 python3 tools/lcpy.py --emulator push snake.py   # also: list, pull NAME, delete NAME, run NAME|FILE

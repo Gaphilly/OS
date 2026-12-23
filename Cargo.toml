@@ -3,7 +3,6 @@ members = [
     "apps/calculation",
     "apps/elements",
     "apps/grapher",
-    "apps/clock",
     "apps/redox",
     "apps/units",
     "apps/settings",

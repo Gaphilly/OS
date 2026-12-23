@@ -244,6 +244,7 @@
     ]
   },
   "clock": {
+    "title": "Horloge et chrono",
     "clock": "Horloge",
     "stopwatch": "Chronomètre",
     "running": "En cours...",
@@ -798,7 +799,6 @@
   "apps": {
     "home": "Accueil",
     "calculation": "Calcul",
-    "clock": "Horloge",
     "elements": "Elements",
     "redox": "Redox",
     "units": "Unites",

@@ -24,10 +24,10 @@ SHARED_EXPORTS := librecalc_ui_draw librecalc_ui_text_size librecalc_ui_key_text
 	librecalc_num_format librecalc_sort_f64 librecalc_solve_roots librecalc_solve_bisect librecalc_solve_extrema librecalc_solve_golden librecalc_solve_integral librecalc_solve_derivative librecalc_solve_linear_system librecalc_solve_polynomial_roots \
 	librecalc_var_get librecalc_var_set librecalc_var_del librecalc_vars librecalc_save librecalc_saved librecalc_save_failed librecalc_copy librecalc_paste librecalc_take_cut librecalc_take_copy librecalc_take_paste \
 	librecalc_plot_window_valid librecalc_plot_window_x_at librecalc_plot_window_y_at librecalc_plot_window_column librecalc_plot_window_row librecalc_plot_window_zoom librecalc_plot_window_pan librecalc_plot_window_navigate librecalc_plot_tick_step librecalc_plot_tick_label librecalc_plot_plot_new librecalc_plot_plot_blank librecalc_plot_plot_axes librecalc_plot_plot_pixel librecalc_plot_plot_rect librecalc_plot_plot_text_at librecalc_plot_plot_label librecalc_plot_plot_runs librecalc_plot_plot_add_run librecalc_plot_plot_push_runs librecalc_plot_plot_curve librecalc_plot_plot_curve_between librecalc_plot_plot_segment librecalc_plot_plot_polyline librecalc_plot_plot_dot librecalc_plot_plot_cross librecalc_plot_plot_bar librecalc_plot_plot_fill_under librecalc_plot_plot_vertical librecalc_plot_plot_horizontal librecalc_plot_plot_cursor librecalc_plot_plot_push librecalc_plot_plot_finish
-LAST_APPS := browser units settings
+APP_ORDER := calculation grapher solver probability sequences statistics redox elements python units settings
 TEST_PACKAGES := librecalc-numeric librecalc-eigenmath librecalc-math librecalc-i18n librecalc-abi \
 	graphite-ui graphite-plot librecalc-probability librecalc-statistics librecalc-solver librecalc-browser
-APPS := home $(filter-out home $(LAST_APPS),$(sort $(notdir $(wildcard apps/*)))) $(LAST_APPS)
+APPS := home $(APP_ORDER) $(filter-out home $(APP_ORDER),$(sort $(notdir $(wildcard apps/*))))
 
 .PHONY: all bootloader kernel eadk sdk test clean release
 
