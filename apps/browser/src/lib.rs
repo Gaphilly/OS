@@ -8,6 +8,7 @@ extern crate alloc;
 mod jpeg;
 mod net;
 mod png;
+mod pointer;
 
 use alloc::{format, string::String, vec::Vec};
 use graphite_ui::{Align, Font, Icon};
@@ -37,20 +38,6 @@ const WIDTHS: [i16; 5] = [320, 480, 640, 960, 1280];
 /// Links that would open a new tab open in this one.
 const SAME_TAB: &str = "addEventListener('click',e=>{let a=e.target.closest&&e.target.\
                         closest('a[target]');if(a)a.target='_self'},true);open=u=>{location.href=u}";
-const POINTER: [&[u8; 8]; 12] = [
-    b"#       ",
-    b"##      ",
-    b"#o#     ",
-    b"#oo#    ",
-    b"#ooo#   ",
-    b"#oooo#  ",
-    b"#ooooo# ",
-    b"#oooooo#",
-    b"#oo#####",
-    b"#o#     ",
-    b"##      ",
-    b"#       ",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Quality {
@@ -105,11 +92,17 @@ impl Quality {
     }
 }
 
-fn draw_frame(data: &[u8]) -> Option<()> {
+fn draw_frame(data: &[u8], pointer: &mut pointer::Pointer) -> Option<()> {
+    // Composite the pointer into each decoded strip before its LCD write, so the
+    // cursor never disappears during a full-page repaint.
+    let paint = |rect, pixels: &mut [u16]| {
+        pointer.composite(rect, pixels);
+        let _ = librecalc_abi::display_push_rect(rect, pixels);
+    };
     if data.starts_with(b"\x89PNG") {
-        png::draw(data, PAGE)
+        png::draw(data, PAGE, paint)
     } else {
-        jpeg::draw(data, PAGE)
+        jpeg::draw(data, PAGE, paint)
     }
 }
 
@@ -407,39 +400,8 @@ fn busy<T>(message: &str, work: impl FnOnce() -> T) -> T {
     done.unwrap()
 }
 
-fn pointer_rect((x, y): (i16, i16)) -> Rect {
-    Rect {
-        x,
-        y,
-        width: 8.min(320 - x),
-        height: 12.min(240 - y),
-    }
-}
-
-fn show(at: (i16, i16), under: &mut [u16; 96]) {
-    let rect = pointer_rect(at);
-    let count = (rect.width * rect.height) as usize;
-    let _ = librecalc_abi::display_pull_rect(rect, &mut under[..count]);
-    let mut sprite = *under;
-    for (index, pixel) in sprite[..count].iter_mut().enumerate() {
-        let (row, column) = (index / rect.width as usize, index % rect.width as usize);
-        match POINTER[row][column] {
-            b'#' => *pixel = 0,
-            b'o' => *pixel = 0xFFFF,
-            _ => {}
-        }
-    }
-    let _ = librecalc_abi::display_push_rect(rect, &sprite[..count]);
-}
-
-fn hide(at: (i16, i16), under: &[u16; 96]) {
-    let rect = pointer_rect(at);
-    let _ = librecalc_abi::display_push_rect(rect, &under[..(rect.width * rect.height) as usize]);
-}
-
 fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
-    let mut pointer = (160, PAGE.y + 100);
-    let mut under = [0; 96];
+    let mut pointer = pointer::Pointer::new((160, PAGE.y + 100));
     let (mut wheel, mut frames, mut result) = (false, 0, None);
     graphite_ui::run(|ui| {
         let loading = if browser.loading { "..." } else { "" };
@@ -457,10 +419,9 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             return;
         }
         if frames == 2 {
-            if draw_frame(&browser.frame).is_none() {
-                let _ = librecalc_abi::display_fill_rect(PAGE, 0xFFFF);
-            }
-            show(pointer, &mut under);
+            let _ = librecalc_abi::display_fill_rect(PAGE, 0xFFFF);
+            pointer.show();
+            let _ = draw_frame(&browser.frame, &mut pointer);
         }
         let mut text = String::new();
         while let Some(typed) = ui.typed(InputMode::Text) {
@@ -495,7 +456,7 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             }
             if ok {
                 for kind in ["mousePressed", "mouseReleased"] {
-                    browser.mouse(kind, pointer, r#","button":"left","clickCount":1"#)?;
+                    browser.mouse(kind, pointer.position, r#","button":"left","clickCount":1"#)?;
                 }
             }
             if exe {
@@ -518,9 +479,9 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
             let directions = [(-1, 0), (1, 0), (0, -1), (0, 1)];
             for (_, (x, y)) in arrows.into_iter().zip(directions).filter(|arrow| arrow.0) {
                 let (scroll, to) = match wheel {
-                    true => ((x * 120, y * 120), pointer),
+                    true => ((x * 120, y * 120), pointer.position),
                     false => {
-                        let to = (pointer.0 + x * step, pointer.1 + y * step);
+                        let to = (pointer.position.0 + x * step, pointer.position.1 + y * step);
                         let inside = (to.0.clamp(0, 319), to.1.clamp(PAGE.y, 239));
                         ((4 * (to.0 - inside.0), 4 * (to.1 - inside.1)), inside)
                     }
@@ -530,11 +491,9 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     let delta = format!(r#","deltaX":{x},"deltaY":{y}"#);
                     browser.mouse("mouseWheel", to, &delta)?;
                 }
-                if to != pointer {
-                    hide(pointer, &under);
-                    pointer = to;
-                    show(pointer, &mut under);
-                    browser.mouse("mouseMoved", pointer, "")?;
+                if to != pointer.position {
+                    pointer.move_to(to);
+                    browser.mouse("mouseMoved", pointer.position, "")?;
                 }
             }
             let message = browser.socket.receive()?;
@@ -555,9 +514,7 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     message.copy_within(start..start + length, 0);
                     message.truncate(length);
                     browser.frame = message;
-                    hide(pointer, &under);
-                    draw_frame(&browser.frame).ok_or("browser.frame_too_large")?;
-                    show(pointer, &mut under);
+                    draw_frame(&browser.frame, &mut pointer).ok_or("browser.frame_too_large")?;
                 }
                 return Ok(busy);
             }
@@ -574,9 +531,7 @@ fn browse(browser: &mut Browser, back: bool) -> Result<(), &'static str> {
                     message.copy_within(start..start + length, 0);
                     message.truncate(length);
                     browser.frame = message;
-                    hide(pointer, &under);
-                    draw_frame(&browser.frame).ok_or("browser.frame_too_large")?;
-                    show(pointer, &mut under);
+                    draw_frame(&browser.frame, &mut pointer).ok_or("browser.frame_too_large")?;
                     browser.call("Page.screencastFrameAck", &ack)?;
                 }
                 Some("Target.targetInfoChanged")

@@ -138,19 +138,19 @@ fn decode(data: &[u8], mut output: impl FnMut(usize, &[u16])) -> Option<()> {
     None
 }
 
-pub fn draw(data: &[u8], area: Rect) -> Option<()> {
+pub fn draw(data: &[u8], area: Rect, mut paint: impl FnMut(Rect, &mut [u16])) -> Option<()> {
     const STRIP_ROWS: usize = 6;
     let mut strip = Vec::new();
     strip.try_reserve_exact(MAX_WIDTH * STRIP_ROWS).ok()?;
     let (mut width, mut top, mut rows) = (0usize, 0usize, 0usize);
-    let flush = |strip: &mut Vec<u16>, width, top, rows| {
+    let mut flush = |strip: &mut Vec<u16>, width, top, rows| {
         let rect = Rect {
             x: area.x,
             y: area.y + top as i16,
             width: width as i16,
             height: rows as i16,
         };
-        let _ = librecalc_abi::display_push_rect(rect, strip);
+        paint(rect, strip);
         strip.clear();
     };
     decode(data, |y, pixels| {

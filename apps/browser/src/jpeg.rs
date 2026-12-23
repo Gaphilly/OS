@@ -103,7 +103,7 @@ fn cos16(k: usize) -> f32 {
 
 /// Draws the picture with its top left corner at `area`'s, cut to `area`. None if it isn't a
 /// baseline JPEG.
-pub fn draw(data: &[u8], area: Rect) -> Option<()> {
+pub fn draw(data: &[u8], area: Rect, mut paint: impl FnMut(Rect, &mut [u16])) -> Option<()> {
     let mut tables = [[None::<Huffman>; 4]; 2];
     let mut quant = [[0u16; 64]; 4];
     let mut components = [Component::default(); 3];
@@ -283,7 +283,7 @@ pub fn draw(data: &[u8], area: Rect) -> Option<()> {
             width: shown_width as i16,
             height: rows as i16,
         };
-        let _ = librecalc_abi::display_push_rect(rect, &pixels[..shown_width * rows]);
+        paint(rect, &mut pixels[..shown_width * rows]);
     }
     Some(())
 }
